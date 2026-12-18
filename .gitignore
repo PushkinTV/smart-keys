@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+config.json
+*.tmp
+dictionaries/*.txt
+!dictionaries/ru_extra.txt
+dictionaries/*.fst
+dictionaries/*.tmp
+target/
+smart_keys.exe
