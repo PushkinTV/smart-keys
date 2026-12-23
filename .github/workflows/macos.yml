@@ -1,8 +1,10 @@
 name: macOS
 
+# Бесплатных машин с macOS у GitHub мало, а задание, которому машина не досталась, роняет весь
+# прогон. Поэтому macOS проверяется перед выпуском и по кнопке, а не при каждом изменении main.
 on:
   push:
-    branches: [main, 'v*']
+    branches: ['v*']
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 
@@ -46,18 +48,13 @@ jobs:
       - name: Tests
         run: cargo test --profile quick --no-default-features
 
-  # Старее пятнадцатой macOS у GitHub машин нет, а с двадцать седьмой их мало. Бывает, что машина
-  # не находится совсем, и тогда весь прогон считается упавшим. Поэтому на ней проверяются только
-  # ветки выпусков, а в остальное время — по кнопке.
+  # Старее пятнадцатой macOS у GitHub машин нет.
   live:
     needs: app
     strategy:
       fail-fast: false
       matrix:
-        os: >-
-          ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main'
-          && '["macos-26", "macos-15", "macos-15-intel"]'
-          || '["macos-26", "macos-15", "macos-15-intel", "xcode-27"]') }}
+        os: [macos-26, macos-15, macos-15-intel, xcode-27]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
