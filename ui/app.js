@@ -658,7 +658,11 @@ $('#add-words').addEventListener('submit', e => {
   field.value = '';
   field.focus();
 });
-$('#hotkey').addEventListener('click', () => listen(!listening));
+$('#hotkey').addEventListener('click', e => {
+  // В macOS щелчок по кнопке сам фокус ей не отдаёт, а без него не видно клавиш.
+  e.currentTarget.focus();
+  listen(!listening);
+});
 $('#hotkey').addEventListener('blur', () => listening && listen(false));
 $('#hotkey').addEventListener('keydown', onHotkey);
 $('#hotkey-clear').addEventListener('click', () => tell('hotkey', { text: '' }));

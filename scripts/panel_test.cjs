@@ -1,9 +1,10 @@
 // Проверяет окно настроек в браузере без окна: страница настоящая, движок настоящий.
 //
 //   cargo build --profile quick --no-default-features --example panel_sim
-//   npm i playwright && npx playwright install chromium
-//   node scripts/panel_test.cjs
-const { chromium } = require(process.env.PLAYWRIGHT || 'playwright');
+//   npm i playwright && npx playwright install chromium webkit
+//   node scripts/panel_test.cjs                  # окно в Windows рисует Chromium
+//   BROWSER=webkit node scripts/panel_test.cjs   # а в macOS и Linux — WebKit
+const browsers = require(process.env.PLAYWRIGHT || 'playwright');
 const { openPanel } = require('./panel_page.cjs');
 
 const APPS = [
@@ -205,7 +206,7 @@ async function fits({ page, go, settle, type, tell }, width) {
 }
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await browsers[process.env.BROWSER || 'chromium'].launch();
   const jobs = Object.entries(tests).map(([name, test]) => [name, test, {}]);
   for (const width of [780, 980, 1600]) jobs.push([`ширина ${width}`, p => fits(p, width), { width }]);
   await Promise.all(jobs.map(async ([name, test, options]) => {

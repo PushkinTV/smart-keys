@@ -32,8 +32,11 @@ jobs:
         run: |
           npm install --silent --no-audit --no-fund --prefix "$env:RUNNER_TEMP\pw" playwright
           $env:PLAYWRIGHT = "$env:RUNNER_TEMP\pw\node_modules\playwright"
-          node "$env:PLAYWRIGHT\cli.js" install chromium --only-shell
+          node "$env:PLAYWRIGHT\cli.js" install chromium webkit --only-shell
           cargo build --profile quick --example panel_sim
+          node scripts/panel_test.cjs
+          # Этим движком окно рисуют macOS и Linux.
+          $env:BROWSER = 'webkit'
           node scripts/panel_test.cjs
 
   app:

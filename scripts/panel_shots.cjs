@@ -4,7 +4,7 @@
 //   node scripts/panel_shots.cjs docs [программа.exe …]
 //
 // Программы из списка попадают на снимок с настоящими иконками.
-const { chromium } = require(process.env.PLAYWRIGHT || 'playwright');
+const browsers = require(process.env.PLAYWRIGHT || 'playwright');
 const { openPanel } = require('./panel_page.cjs');
 const path = require('path');
 const [out, ...files] = process.argv.slice(2);
@@ -37,7 +37,7 @@ async function take(browser, dark) {
 }
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await browsers[process.env.BROWSER || 'chromium'].launch();
   const errors = (await Promise.all([false, true].map(dark => take(browser, dark)))).flat();
   await browser.close();
   errors.forEach(error => console.error(error));
