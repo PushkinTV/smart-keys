@@ -89,6 +89,7 @@ pub struct Extras {
     pub config: PathBuf,
     /// Чего не хватает, чтобы программа работала: `accessibility` — разрешения в macOS,
     /// `input` — доступа к клавиатуре в Linux, `gnome_extension` — расширения GNOME.
+    /// `taken` — клавиатуру забрала другая программа, `desktop` — такой рабочий стол мы не знаем.
     pub needs: Option<&'static str>,
     /// Настройки, которых в этой системе нет.
     pub unsupported: &'static [Flag],

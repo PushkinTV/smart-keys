@@ -189,6 +189,8 @@ const tests = {
     same('сказано', [await page.isVisible('#banner'), await page.textContent('#state-title'), await page.isVisible('#power')], [true, 'Не работает', false]);
     await page.click('#banner button'); await settle();
     same('кнопка', sent.at(-1), { cmd: 'grant_access' });
+    await tell({ extras: { needs: 'taken' } });
+    same('без кнопки, когда она не поможет', [await page.isVisible('#banner b'), await page.isVisible('#banner button')], [true, false]);
     await tell({ extras: { needs: null } });
     same('всё в порядке', [await page.isVisible('#banner'), await page.textContent('#state-title')], [false, 'Работает']);
   },
