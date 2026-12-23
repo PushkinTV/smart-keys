@@ -55,3 +55,17 @@ jobs:
           Get-WinUserLanguageList | Format-Table LanguageTag, InputMethodTips
       - name: Real typing
         run: python scripts/live_e2e_test.py out/SmartKeys/smart_keys.exe
+      - name: Real typing in a terminal
+        run: python scripts/live_console_test.py out/SmartKeys/smart_keys.exe
+      - name: Settings window
+        run: |
+          npm install --silent --no-audit --no-fund --prefix "$env:RUNNER_TEMP\pw" playwright-core
+          $env:PLAYWRIGHT = "$env:RUNNER_TEMP\pw\node_modules\playwright-core"
+          New-Item -ItemType Directory shots | Out-Null
+          node scripts/window_test.cjs out/SmartKeys --visible --shots shots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-shots
+          path: shots
+          if-no-files-found: ignore

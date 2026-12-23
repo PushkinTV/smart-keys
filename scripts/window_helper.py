@@ -1,0 +1,193 @@
+"""Помощник window_test.cjs: запускает SmartKeys, показывает и трогает его окна.
+
+    python window_helper.py hidden|visible <программа> [ключи…]
+
+hidden — на отдельном невидимом рабочем столе: окна, иконки и нажатия на экран не
+попадают, поэтому проверка не мешает человеку. visible — на обычном: только там
+работают настоящие клавиши, это для пустой машины.
+Первая строка ответа — номер процесса. Дальше на каждую строку ввода одна строка:
+  window             номер процесса, видно ли окно настроек, размер и место
+  close              закрыть окно настроек крестиком
+  left               щёлкнуть иконку в трее левой кнопкой
+  dialog <путь>      выбрать этот файл в открытом окне выбора программы
+  click <x> <y>      щёлкнуть настоящей мышью в этой точке окна настроек
+  type ru|en <текст> набрать текст в окне настроек настоящими клавишами
+  end                завершить основную программу
+"""
+import ctypes as c
+import ctypes.wintypes as w
+import subprocess
+import sys
+import threading
+import time
+
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stdin.reconfigure(encoding="utf-8")
+user, kernel = c.WinDLL("user32", use_last_error=True), c.WinDLL("kernel32", use_last_error=True)
+
+
+class STARTUPINFO(c.Structure):
+    _fields_ = ([("cb", w.DWORD), ("r", w.LPWSTR), ("desktop", w.LPWSTR), ("title", w.LPWSTR)]
+                + [(n, w.DWORD) for n in "x y xs ys xc yc fill flags".split()]
+                + [("show", w.WORD), ("cb2", w.WORD), ("r2", c.c_void_p), ("i", w.HANDLE), ("o", w.HANDLE), ("e", w.HANDLE)])
+
+
+class PROCESS(c.Structure):
+    _fields_ = [("process", w.HANDLE), ("thread", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
+
+
+class GUITHREADINFO(c.Structure):
+    _fields_ = [("cb", w.DWORD), ("flags", w.DWORD)] + [(n, w.HWND) for n in "active focus capture menu size caret".split()] + [("rect", w.RECT)]
+
+
+for lib, name, res, args in [
+    (user, "CreateDesktopW", w.HANDLE, [w.LPCWSTR, c.c_void_p, c.c_void_p, w.DWORD, w.DWORD, c.c_void_p]),
+    (user, "SetThreadDesktop", w.BOOL, [w.HANDLE]),
+    (user, "PostMessageW", w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+    (user, "SendMessageW", c.c_ssize_t, [w.HWND, w.UINT, w.WPARAM, c.c_void_p]),
+    (user, "FindWindowW", w.HWND, [w.LPCWSTR, w.LPCWSTR]),
+    (user, "FindWindowExW", w.HWND, [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR]),
+    (user, "GetDlgItem", w.HWND, [w.HWND, c.c_int]),
+    (user, "GetForegroundWindow", w.HWND, []),
+    (user, "GetGUIThreadInfo", w.BOOL, [w.DWORD, c.POINTER(GUITHREADINFO)]),
+    (user, "GetWindowThreadProcessId", w.DWORD, [w.HWND, c.POINTER(w.DWORD)]),
+    (user, "GetWindowTextW", c.c_int, [w.HWND, w.LPWSTR, c.c_int]),
+    (user, "GetWindowRect", w.BOOL, [w.HWND, c.POINTER(w.RECT)]),
+    (user, "IsWindowVisible", w.BOOL, [w.HWND]),
+    (user, "LoadKeyboardLayoutW", w.HANDLE, [w.LPCWSTR, w.UINT]),
+    (kernel, "CreateProcessW", w.BOOL, [w.LPCWSTR, w.LPWSTR, c.c_void_p, c.c_void_p, w.BOOL, w.DWORD, c.c_void_p, w.LPCWSTR, c.c_void_p, c.c_void_p]),
+    (kernel, "WaitForSingleObject", w.DWORD, [w.HANDLE, w.DWORD]),
+    (kernel, "TerminateProcess", w.BOOL, [w.HANDLE, w.UINT]),
+    (kernel, "OpenProcess", w.HANDLE, [w.DWORD, w.BOOL, w.DWORD]),
+    (kernel, "CloseHandle", w.BOOL, [w.HANDLE]),
+    (kernel, "QueryFullProcessImageNameW", w.BOOL, [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]),
+]:
+    f = getattr(lib, name)
+    f.restype, f.argtypes = res, args
+EachWindow = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+WM_CLOSE, WM_SETTEXT, WM_COMMAND, WM_INPUTLANGCHANGEREQUEST = 0x10, 0x0C, 0x111, 0x50
+WM_TRAY, WM_LBUTTONUP = 0x8001, 0x0202
+
+
+def owner(hwnd):
+    pid = w.DWORD()
+    user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+    return pid.value
+
+
+def program(pid):
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    name, size = c.create_unicode_buffer(1024), w.DWORD(1024)
+    kernel.QueryFullProcessImageNameW(handle, 0, name, c.byref(size))
+    kernel.CloseHandle(handle)
+    return name.value.rsplit("\\", 1)[-1].lower()
+
+
+def panel(what=lambda title, cls: title == "SmartKeys"):
+    """Окно программы smart_keys_settings, у которого подходят заголовок и класс."""
+    found = []
+
+    def look(hwnd, _):
+        title, cls = c.create_unicode_buffer(100), c.create_unicode_buffer(100)
+        user.GetWindowTextW(hwnd, title, 100)
+        user.GetClassNameW(hwnd, cls, 100)
+        if what(title.value, cls.value) and program(owner(hwnd)) == "smart_keys_settings.exe":
+            found.append(hwnd)
+        return True
+    user.EnumWindows(EachWindow(look), 0)
+    return found[0] if found else None
+
+
+def window():
+    hwnd = panel()
+    if not hwnd:
+        return "нет"
+    r = w.RECT()
+    user.GetWindowRect(hwnd, c.byref(r))
+    seen = "видно" if user.IsWindowVisible(hwnd) else "скрыто"
+    return f"{owner(hwnd)} {seen} {r.right - r.left}x{r.bottom - r.top}+{r.left}+{r.top}"
+
+
+def close():
+    hwnd = panel()
+    return bool(hwnd and user.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+
+
+def left():
+    hwnd = user.FindWindowW("SmartKeysHiddenWindowClass", None)
+    return bool(hwnd and user.PostMessageW(hwnd, WM_TRAY, 0, WM_LBUTTONUP))
+
+
+def dialog(path):
+    for _ in range(100):
+        time.sleep(0.1)
+        hwnd = panel(lambda _, cls: cls == "#32770")
+        # Поле имени файла: список, внутри него список попроще, внутри строка ввода.
+        box = hwnd and user.GetDlgItem(hwnd, 1148)
+        if not box:
+            continue
+        for cls in ("ComboBox", "Edit"):
+            box = user.FindWindowExW(box, None, cls, None) or box
+        time.sleep(0.3)
+        user.SendMessageW(box, WM_SETTEXT, 0, c.create_unicode_buffer(path))
+        user.PostMessageW(hwnd, WM_COMMAND, 1, 0)
+        return True
+    return False
+
+
+def click(x, y):
+    import live_e2e_test as live
+    top = panel()
+    live.MINE.add(top)
+    at = w.POINT(int(x), int(y))
+    user.ClientToScreen(top, c.byref(at))
+    live.click(at.x, at.y)
+    return user.GetForegroundWindow() == top
+
+
+def type_text(lang, text):
+    import live_e2e_test as live
+    top = panel()
+    if user.GetForegroundWindow() != top:
+        return False
+    live.MINE.add(top)
+    info = GUITHREADINFO(cb=c.sizeof(GUITHREADINFO))
+    user.GetGUIThreadInfo(0, c.byref(info))
+    user.PostMessageW(info.focus or top, WM_INPUTLANGCHANGEREQUEST, 0, live.HKL[lang])
+    time.sleep(0.4)
+    live.keys(text, lang, 0.03)
+    return True
+
+
+def main():
+    hidden, command = sys.argv[1] == "hidden", sys.argv[2:]
+    si, pi = STARTUPINFO(), PROCESS()
+    si.cb = c.sizeof(STARTUPINFO)
+    if hidden:
+        desktop = user.CreateDesktopW("SmartKeysTest", None, None, 0, 0x10000000, None)
+        if not desktop or not user.SetThreadDesktop(desktop):
+            sys.exit(f"рабочий стол не создан: {c.get_last_error()}")
+        si.desktop = "WinSta0\\SmartKeysTest"
+    line = c.create_unicode_buffer(subprocess.list2cmdline(command))
+    if not kernel.CreateProcessW(None, line, None, None, False, 0, None, None, c.byref(si), c.byref(pi)):
+        sys.exit(f"не запустилось: {c.get_last_error()}")
+    print(pi.pid, flush=True)
+
+    def end():
+        return bool(kernel.TerminateProcess(pi.process, 1))
+    watchdog = threading.Timer(120, end)
+    watchdog.daemon = True
+    watchdog.start()
+    # Команда и сколько у неё слов: последнее может быть с пробелами.
+    commands = {"window": (window, 0), "close": (close, 0), "left": (left, 0), "dialog": (dialog, 1),
+                "click": (click, 2), "type": (type_text, 2), "end": (end, 0)}
+    for text in sys.stdin:
+        name, *rest = text.rstrip("\n").split(" ", 1)
+        run, count = commands[name]
+        print(run(*(rest[0].split(" ", count - 1) if rest else [])), flush=True)
+    end()
+    kernel.WaitForSingleObject(pi.process, 3000)
+
+
+if __name__ == "__main__":
+    main()
