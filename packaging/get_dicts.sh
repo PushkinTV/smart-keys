@@ -11,6 +11,10 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fsSL --retry 3 -o "$tmp/dicts.zip" "$url"
 have=$( (sha256sum "$tmp/dicts.zip" 2>/dev/null || shasum -a 256 "$tmp/dicts.zip") | cut -d' ' -f1)
 [ "$have" = "$sum" ] || { echo "архив со словарями не тот: $have" >&2; exit 1; }
-unzip -q -o "$tmp/dicts.zip" 'dictionaries/*.skd' -d "$tmp"
+if command -v unzip >/dev/null; then
+  unzip -q -o "$tmp/dicts.zip" 'dictionaries/*.skd' -d "$tmp"
+else
+  7z x -y -o"$tmp" "$tmp/dicts.zip" 'dictionaries/*.skd' >/dev/null
+fi
 mv "$tmp"/dictionaries/*.skd dictionaries/
 ls -l dictionaries/*.skd
