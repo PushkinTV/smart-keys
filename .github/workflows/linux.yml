@@ -1,0 +1,213 @@
+name: Linux
+
+on:
+  push:
+    branches: [main, 'v*', 'port/linux*']
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  LIVE: tests/live/linux
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: ubuntu-22.04 }
+          - { arch: arm64, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    # Письма о неудаче нужны только о главной ветке.
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Libraries
+        run: |
+          sudo timeout 120 apt-get update -qq || sudo apt-get update -qq
+          sudo apt-get install -qq -y libxkbcommon-dev libgtk-3-dev libwebkit2gtk-4.1-dev rpm
+      - name: Build
+        run: packaging/linux/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: out/*
+          compression-level: 0
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: 'ubuntu:22.04', arch: x64, os: ubuntu-latest }
+          - { system: 'ubuntu:24.04', arch: x64, os: ubuntu-latest }
+          - { system: 'ubuntu:24.04', arch: arm64, os: ubuntu-24.04-arm }
+          - { system: 'debian:stable', arch: x64, os: ubuntu-latest }
+          - { system: 'fedora:latest', arch: x64, os: ubuntu-latest }
+          - { system: 'fedora:latest', arch: arm64, os: ubuntu-24.04-arm }
+          - { system: 'opensuse/tumbleweed', arch: x64, os: ubuntu-latest }
+          - { system: 'archlinux:latest', arch: x64, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-${{ matrix.arch }}
+          path: got
+      - name: Install, check, remove
+        run: docker run --rm -v "$PWD:/work" -w /work "${{ matrix.system }}" sh packaging/linux/check.sh got
+
+  # Модульные проверки и поломки по заказу: для них нужна особая сборка.
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Desktop
+        run: |
+          packaging/get_dicts.sh
+          sudo $LIVE/x11_session.sh install
+      - name: Tests
+        run: |
+          sudo apt-get install -qq -y libxkbcommon-dev
+          cargo test --profile quick --no-default-features
+      - name: Broken on purpose
+        run: |
+          cargo build --profile quick --no-default-features --features faults --bin smart_keys
+          sudo install -D -m 755 -t /usr/lib/smart-keys target/quick/smart_keys packaging/linux/grant-access
+          sudo install -D -m 644 -t /usr/lib/smart-keys/dictionaries dictionaries/ru.skd dictionaries/en.skd
+          sudo /usr/lib/smart-keys/grant-access
+          sudo $LIVE/x11_session.sh start "$USER"
+          sudo $LIVE/x11_session.sh check "$USER" /usr/lib/smart-keys/smart_keys faults
+
+  x11:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-x64
+          path: got
+      - name: Desktop
+        run: |
+          sudo $LIVE/x11_session.sh install
+          sudo apt-get install -qq -y ./got/*.deb
+          sudo $LIVE/x11_session.sh start "$USER"
+      - name: Real typing
+        run: sudo $LIVE/x11_session.sh check "$USER" /usr/lib/smart-keys/smart_keys
+      - name: Settings window and tray
+        run: sudo $LIVE/x11_session.sh check "$USER" /usr/lib/smart-keys/smart_keys window own
+      # Последней: после смены консоли Xorg без настоящего экрана клавиатуры теряет.
+      - name: Another user of the computer
+        run: sudo $LIVE/x11_session.sh check "$USER" /usr/lib/smart-keys/smart_keys strangers
+
+  # Настоящие рабочие столы в виртуальной машине: клавиши приходят в неё как от железа.
+  desktop:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { desktop: gnome, system: 'ubuntu:24.04' }
+          - { desktop: gnome, system: 'ubuntu:26.04' }
+          - { desktop: gnome, system: 'ubuntu:26.10' }
+          - { desktop: gnome_xorg, system: 'ubuntu:24.04' }
+          - { desktop: kde, system: 'ubuntu:24.04' }
+          - { desktop: kde, system: 'ubuntu:26.04' }
+          - { desktop: kde_xorg, system: 'ubuntu:24.04' }
+          - { desktop: cinnamon, system: 'ubuntu:26.04' }
+          - { desktop: cinnamon, system: 'ubuntu:26.10' }
+          - { desktop: xfce, system: 'ubuntu:26.04' }
+          - { desktop: sway, system: 'ubuntu:26.04' }
+          - { desktop: hyprland, system: 'ubuntu:26.04' }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    env:
+      VM: python3 tests/live/linux/vm.py
+      DISK: /mnt/vm/disk.qcow2
+      TEST: python3 /opt/live/live.py ${{ matrix.desktop }} tester /usr/lib/smart-keys/smart_keys
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-x64
+          path: got
+      - name: Virtual machine
+        run: |
+          sudo timeout 120 apt-get update -qq || sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends qemu-system-x86 qemu-utils
+          sudo chmod 666 /dev/kvm
+          sudo install -d -o "$USER" /mnt/vm
+          echo "CACHE=desktop-${{ matrix.desktop }}-${{ matrix.system }}-${{ hashFiles('tests/live/linux/image.sh', 'tests/live/linux/desktops/*.sh', 'tests/live/linux/desktops/*.conf') }}" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v6
+        id: disk
+        with:
+          path: /mnt/vm
+          key: ${{ env.CACHE }}
+      - name: Its disk
+        if: steps.disk.outputs.cache-hit != 'true'
+        run: |
+          $VM build ${{ matrix.system }} ${{ matrix.desktop }} $DISK
+          ls -lh /mnt/vm
+      - uses: actions/cache/save@v6
+        if: steps.disk.outputs.cache-hit != 'true'
+        with:
+          path: /mnt/vm
+          key: ${{ env.CACHE }}
+      - name: Sign in and install
+        run: |
+          $VM start $DISK
+          $VM put tests/live/linux/* /opt/live
+          $VM put got/*.deb /root
+          $VM run 'apt-get -o Acquire::Retries=3 install -qq -y /root/*.deb'
+          $VM shot desktop
+      - name: First start
+        if: startsWith(matrix.desktop, 'gnome')
+        run: |
+          $VM run $TEST extension_new
+          $VM restart
+      - name: Real typing
+        run: $VM check 600 $TEST
+      - name: The desktop itself
+        if: ${{ !cancelled() }}
+        run: $VM check 600 $TEST own
+      # После неё: оболочка GNOME 46 падала, когда экран читали после блокировки.
+      - name: Settings window and tray
+        if: ${{ !cancelled() }}
+        run: $VM check 300 $TEST window
+      - name: Another user of the computer
+        if: ${{ !cancelled() }}
+        run: $VM check 300 $TEST strangers text
+      - name: What the system says
+        if: ${{ !cancelled() }}
+        run: |
+          $VM run 'journalctl -b --no-pager' > /tmp/smart-keys-shots/journal.log
+          grep -i 'smart.keys\|JS ERROR\|core.dump\|segfault' /tmp/smart-keys-shots/journal.log | tail -50
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: desktop-${{ matrix.desktop }}-${{ strategy.job-index }}
+          path: /tmp/smart-keys-shots
