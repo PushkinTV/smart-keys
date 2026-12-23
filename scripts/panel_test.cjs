@@ -194,6 +194,18 @@ const tests = {
     await tell({ extras: { needs: null } });
     same('всё в порядке', [await page.isVisible('#banner'), await page.textContent('#state-title')], [false, 'Работает']);
   },
+
+  async 'у каждой системы свои слова'({ page, tell }) {
+    const state = await tell({ extras: { needs: 'accessibility' } });
+    const texts = async os => {
+      await page.evaluate(m => receive(m), { ...state, os });
+      return Promise.all(['#games-text', '#autostart-title', '#switch-layout-title'].map(id => page.textContent(id)));
+    };
+    const screen = 'Когда программа занимает весь экран. Браузеров и редакторов это не касается.';
+    same('Windows', await texts('windows'), [screen, 'Запускать вместе с Windows', 'Переключать и раскладку Windows']);
+    same('Linux', await texts('linux'), [screen, 'Запускать вместе с системой', 'Переключать и раскладку системы']);
+    same('macOS', await texts('macos'), ['Игры узнаются по категории, которую указал разработчик.', 'Запускать вместе с macOS', 'Переключать и раскладку macOS']);
+  },
 };
 
 /** Ничего не вылезает вбок ни на одной странице. */
