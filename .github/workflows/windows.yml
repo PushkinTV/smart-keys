@@ -1,0 +1,57 @@
+name: Windows
+
+on:
+  push:
+    branches: [main, v2.1]
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  PYTHONUTF8: 1
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dictionaries
+        shell: bash
+        run: packaging/get_dicts.sh
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --profile quick
+
+  app:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dictionaries
+        shell: bash
+        run: packaging/get_dicts.sh
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --bin smart_keys --bin smart_keys_settings
+      - name: Pack
+        run: packaging/windows.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: out/*.zip
+          compression-level: 0
+      - name: Russian keyboard
+        run: |
+          $list = New-WinUserLanguageList en-US
+          $list.Add('ru')
+          Set-WinUserLanguageList $list -Force
+          Get-WinUserLanguageList | Format-Table LanguageTag, InputMethodTips
+      - name: Real typing
+        run: python scripts/live_e2e_test.py out/SmartKeys/smart_keys.exe
