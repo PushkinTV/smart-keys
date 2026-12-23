@@ -142,7 +142,7 @@ def left():
 
 
 def dialog(path):
-    asked = 0
+    asked, tries = 0, 0
     for _ in range(150):
         time.sleep(0.1)
         found = panels(lambda _, cls: cls == "#32770")
@@ -154,6 +154,9 @@ def dialog(path):
             user.PostMessageW(next(hwnd for hwnd in found if hwnd not in main), WM_CLOSE, 0, 0)
             asked = 0
         elif main and time.monotonic() > asked + 3:
+            tries += 1
+            if tries > 3:
+                break
             # Поле имени файла: список, внутри него список попроще, внутри строка ввода.
             box = user.GetDlgItem(main[0], 1148)
             for cls in ("ComboBox", "Edit"):

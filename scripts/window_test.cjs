@@ -105,9 +105,13 @@ const portIsFree = () => new Promise(done => {
   await page.click('[data-go=apps]');
   await page.click('#apps-known summary >> nth=5'); await page.click('[data-key="cmd.exe"] [data-value=off]');
   check('режим программы записан', (await until(() => saved().excluded_processes?.includes('cmd.exe')))[0]);
-  await page.click('#choose-app');
-  const picked = await ask('dialog C:\\Windows\\regedit.exe');
-  check('программа выбрана файлом', (await until(() => saved().excluded_processes?.includes('regedit.exe')))[0], `окно выбора: ${picked}`);
+  if (visible) {
+    // Только на чужом компьютере: об ошибках окно выбора сообщает звуком, а он слышен и с
+    // невидимого рабочего стола.
+    await page.click('#choose-app');
+    const picked = await ask('dialog C:\\Windows\\regedit.exe');
+    check('программа выбрана файлом', (await until(() => saved().excluded_processes?.includes('regedit.exe')))[0], `окно выбора: ${picked}`);
+  }
   if (failed.length) await screen('failed');
   await page.click('[data-go=overview]'); await page.click('#power');
   check('выключено', (await until(() => saved().enabled === false))[0] && await text('#state-title') === 'Выключено');
