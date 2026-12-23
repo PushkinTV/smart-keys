@@ -34,10 +34,11 @@ fn ico(sizes: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Иконка macOS.
+/// Иконка macOS. Самые мелкие картинки — для экранов Retina: в виде PNG macOS понимает
+/// только их, а вместо обычных 16 и 32 точек показала бы цветной шум.
 fn icns() -> Vec<u8> {
     let kinds: &[(&[u8; 4], u32)] =
-        &[(b"icp4", 16), (b"icp5", 32), (b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024)];
+        &[(b"ic11", 32), (b"ic12", 64), (b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024)];
     let mut body = Vec::new();
     for (kind, size) in kinds {
         let image = png(*size, &icon::app(*size));
