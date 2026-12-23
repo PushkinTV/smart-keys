@@ -2,7 +2,8 @@ name: Windows
 
 on:
   push:
-    branches: [main, v2.1]
+    branches: [main, 'v*']
+    paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 
 concurrency:
@@ -67,20 +68,25 @@ jobs:
           Set-WinUserLanguageList $list -Force
           Get-WinUserLanguageList | Format-Table LanguageTag, InputMethodTips
       - name: Real typing
-        run: python scripts/live_e2e_test.py out/SmartKeys/smart_keys.exe
+        shell: bash
+        run: tests/live/twice.sh python scripts/live_e2e_test.py out/SmartKeys/smart_keys.exe
       - name: Real typing in a terminal
-        run: python scripts/live_console_test.py out/SmartKeys/smart_keys.exe
-      - name: Settings window
+        shell: bash
+        run: tests/live/twice.sh python scripts/live_console_test.py out/SmartKeys/smart_keys.exe
+      - name: Debugging port of the settings window
         run: |
           # Программа здесь работает от администратора, и отладочный порт движок окна
           # берёт только отсюда.
           $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
           New-Item $key -Force | Out-Null
           New-ItemProperty $key -Name smart_keys_settings.exe -Value '--remote-debugging-port=9341' | Out-Null
-          npm install --silent --no-audit --no-fund --prefix "$env:RUNNER_TEMP\pw" playwright-core
-          $env:PLAYWRIGHT = "$env:RUNNER_TEMP\pw\node_modules\playwright-core"
-          New-Item -ItemType Directory shots | Out-Null
-          node scripts/window_test.cjs out/SmartKeys --visible --shots shots
+      - name: Settings window
+        shell: bash
+        run: |
+          npm install --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/pw" playwright-core
+          export PLAYWRIGHT="$RUNNER_TEMP/pw/node_modules/playwright-core"
+          mkdir shots
+          tests/live/twice.sh node scripts/window_test.cjs out/SmartKeys --visible --shots shots
       - uses: actions/upload-artifact@v7
         if: always()
         with:
