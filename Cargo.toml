@@ -1,22 +1,51 @@
 [package]
 name = "smart_keys"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 default-run = "smart_keys"
-description = "Локальная утилита автокоррекции RU/EN, переключения раскладки и защиты от утечек для Windows"
+description = "Автокоррекция RU/EN: исправляет опечатки и забытую раскладку прямо во время набора, без интернета"
+license = "MIT"
+repository = "https://github.com/PushkinTV/smart-keys"
+
+[features]
+default = ["panel"]
+# Окно настроек. Сама программа без него тоже работает и собирается без лишних библиотек.
+panel = ["dep:tao", "dep:wry"]
+
+[[bin]]
+name = "smart_keys"
+path = "src/main.rs"
+
+[[bin]]
+name = "smart_keys_settings"
+path = "src/bin/smart_keys_settings.rs"
+required-features = ["panel"]
+
+[[bin]]
+name = "build_dicts"
+path = "src/bin/build_dicts.rs"
 
 [dependencies]
 fst = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", optional = true }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -24,8 +53,19 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+png = "0.18"
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# Для работы над программой: собирается в несколько раз быстрее.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

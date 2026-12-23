@@ -1,7 +1,12 @@
 pub mod config;
 pub mod corrector;
 pub mod engine;
+pub mod icon;
 pub mod keyboard_geo;
+pub mod known_apps;
 pub mod lexicon;
 pub mod model;
+pub mod panel;
+pub mod panel_link;
 pub mod secrets_guard;
+pub mod system;

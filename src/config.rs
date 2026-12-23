@@ -6,44 +6,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+use crate::known_apps::{self, Kind};
+
 /// Номер формата. Меняется, когда старые настройки надо перенести в новые поля.
 pub const CONFIG_VERSION: u32 = 2;
-
-/// Где программа молчит совсем.
-pub const DEFAULT_EXCLUDED: &[&str] = &[
-    // Менеджеры паролей
-    "keepass.exe", "keepassxc.exe", "bitwarden.exe", "1password.exe",
-    // CAD, 3D и графика: клавиши без Ctrl — это команды
-    "acad.exe", "blender.exe", "photoshop.exe", "illustrator.exe", "afterfx.exe",
-    "premiere pro.exe", "adobe premiere pro.exe", "figma.exe",
-    // Удалённый рабочий стол: там работает своя раскладка
-    "mstsc.exe", "anydesk.exe", "teamviewer.exe", "parsec.exe", "moonlight.exe",
-    // Игры — на случай оконного режима
-    "cs2.exe", "dota2.exe", "valorant-win64-shipping.exe", "javaw.exe", "r5apex.exe",
-    "rustclient.exe", "escapefromtarkov.exe", "gta5.exe", "rdr2.exe", "cyberpunk2077.exe",
-    "witcher3.exe", "league of legends.exe", "overwatch.exe", "helldivers2.exe",
-    "fortniteclient-win64-shipping.exe", "eldenring.exe", "bg3.exe",
-];
-
-/// Редакторы кода и терминалы: исправляется только русский текст. Код, команды и
-/// английские слова остаются как есть.
-pub const DEFAULT_PROSE_ONLY: &[&str] = &[
-    "code.exe", "code - insiders.exe", "cursor.exe", "windsurf.exe", "antigravity.exe", "zed.exe",
-    "pycharm64.exe", "idea64.exe", "clion64.exe", "rustrover64.exe", "webstorm64.exe",
-    "devenv.exe", "sublime_text.exe", "notepad++.exe", "claude.exe",
-    "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe",
-    "openconsole.exe", "mintty.exe", "bash.exe", "wsl.exe", "wezterm-gui.exe", "alacritty.exe",
-];
-
-const BROWSERS: &[&str] = &[
-    "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "browser.exe",
-    "vivaldi.exe", "chromium.exe", "helium.exe", "arc.exe",
-];
 
 pub const DEFAULT_PAUSE_HOTKEY: &str = "Ctrl+Alt+P";
 
 /// Что делать в конкретной программе.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AppMode {
     /// Исправлять всё.
     Full,
@@ -51,6 +23,29 @@ pub enum AppMode {
     ProseOnly,
     /// Ничего.
     Off,
+}
+
+/// Насколько уверенной должна быть замена. На 119 тысячах слов, которых не было при
+/// настройке, осторожная портит 1,5 верных слова на тысячу и исправляет 48 % опечаток,
+/// обычная — 2,2 и 60 %, смелая — 3,7 и 65 %.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Boldness {
+    Careful,
+    #[default]
+    Normal,
+    Bold,
+}
+
+impl Boldness {
+    /// Прибавка к порогу решения, в тех же единицах, что и [`crate::model::Params`].
+    pub fn threshold_shift(self) -> f32 {
+        match self {
+            Boldness::Careful => 2.4,
+            Boldness::Normal => 0.0,
+            Boldness::Bold => -1.4,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -65,14 +60,11 @@ fn default_min_len() -> usize {
 fn default_hotkey() -> String {
     DEFAULT_PAUSE_HOTKEY.to_string()
 }
-fn owned(list: &[&str]) -> Vec<String> {
-    list.iter().map(|s| s.to_string()).collect()
-}
 fn default_excluded() -> Vec<String> {
-    owned(DEFAULT_EXCLUDED)
+    known_apps::ids_with_mode(AppMode::Off)
 }
 fn default_prose_only() -> Vec<String> {
-    owned(DEFAULT_PROSE_ONLY)
+    known_apps::ids_with_mode(AppMode::ProseOnly)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +93,8 @@ pub struct AppConfig {
     pub auto_whitelist_after: u32,
     #[serde(default = "default_min_len")]
     pub min_word_len: usize,
+    #[serde(default)]
+    pub boldness: Boldness,
     #[serde(default = "default_excluded")]
     pub excluded_processes: Vec<String>,
     #[serde(default = "default_prose_only")]
@@ -125,6 +119,7 @@ impl Default for AppConfig {
             pause_hotkey: default_hotkey(),
             auto_whitelist_after: 2,
             min_word_len: 3,
+            boldness: Boldness::Normal,
             excluded_processes: default_excluded(),
             prose_only_processes: default_prose_only(),
             user_words: Vec::new(),
@@ -158,7 +153,9 @@ impl AppConfig {
     }
 
     pub fn is_browser(&self, process: Option<&str>) -> bool {
-        process.is_some_and(|p| BROWSERS.contains(&p.to_lowercase().as_str()))
+        process
+            .and_then(|p| known_apps::find(&p.to_lowercase()))
+            .is_some_and(|k| k.kind == Kind::Browser)
     }
 
     /// Программы, где пишут текст и на весь экран: игровая пауза к ним не относится.
@@ -198,6 +195,38 @@ impl AppConfig {
         }
     }
 
+    /// Слово не исправлять, но и не предлагать вместо других: его могли набрать с ошибкой.
+    pub fn protect_word(&mut self, word: &str) {
+        let key = word.trim().to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let count = self.revert_counts.entry(key.clone()).or_insert(0);
+        *count = (*count).max(self.auto_whitelist_after.max(1));
+        if !self.user_words_set().contains(&key) {
+            self.user_words.push(key);
+        }
+    }
+
+    /// Личное слово: не исправлять и предлагать, если в нём ошиблись.
+    pub fn add_word(&mut self, word: &str) {
+        let key = word.trim().to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        self.revert_counts.remove(&key);
+        if !self.user_words_set().contains(&key) {
+            self.user_words.push(key);
+        }
+    }
+
+    /// Забывает слово совсем: и из белого списка, и из счётчика возвратов.
+    pub fn remove_word(&mut self, word: &str) {
+        let key = word.trim().to_lowercase();
+        self.user_words.retain(|w| w.trim().to_lowercase() != key);
+        self.revert_counts.remove(&key);
+    }
+
     /// Переносит настройки прошлых версий. Возвращает true, если что-то поменялось.
     fn migrate(&mut self) -> bool {
         if self.version >= CONFIG_VERSION {
@@ -205,11 +234,18 @@ impl AppConfig {
         }
         // В первой версии редакторы кода и терминалы были в полных исключениях. Теперь
         // для них есть режим «только русский текст».
-        self.excluded_processes
-            .retain(|p| !DEFAULT_PROSE_ONLY.contains(&p.trim().to_lowercase().as_str()));
+        let prose = default_prose_only();
+        self.excluded_processes.retain(|p| !prose.contains(&p.trim().to_lowercase()));
         self.version = CONFIG_VERSION;
         true
     }
+}
+
+/// Настройки, если файл на месте и целый.
+pub fn read_config(path: &Path) -> Option<AppConfig> {
+    let mut cfg: AppConfig = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    cfg.migrate();
+    Some(cfg)
 }
 
 pub fn load_config(path: &Path) -> AppConfig {

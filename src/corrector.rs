@@ -169,6 +169,8 @@ pub struct SmartCorrector {
     pub en: Lexicon,
     pub params: Params,
     habits: HashMap<&'static str, String>,
+    /// Личные слова, которые добавлены в словари, и частоты, что были там до этого.
+    learned: Vec<(String, Option<u64>)>,
 }
 
 /// Привычные ошибки, у которых ответ один и известен заранее: «вообщем» → «в общем».
@@ -267,7 +269,7 @@ pub fn is_user_word(word: &str, user_words: &HashSet<String>) -> bool {
 impl SmartCorrector {
     pub fn new(ru: Lexicon, en: Lexicon) -> Self {
         let params = ru.channel.p;
-        Self { ru, en, params, habits: habits() }
+        Self { ru, en, params, habits: habits(), learned: Vec::new() }
     }
 
     /// Загружает готовые словари `ru.skd` и `en.skd`. Если их нет, программа работает
@@ -281,20 +283,33 @@ impl SmartCorrector {
             Lexicon::load(lang, &dict_dir.join(name), params)
                 .unwrap_or_else(|_| Lexicon::new(lang, params))
         };
-        Self { ru: get(Lang::Ru, "ru.skd"), en: get(Lang::En, "en.skd"), params, habits: habits() }
+        let mut both = Self::new(get(Lang::Ru, "ru.skd"), get(Lang::En, "en.skd"));
+        both.params = params;
+        both
     }
 
     pub fn is_ready(&self) -> bool {
         !self.ru.is_empty()
     }
 
+    fn lex_of(&mut self, word: &str) -> &mut Lexicon {
+        if word.chars().any(is_ru_letter) { &mut self.ru } else { &mut self.en }
+    }
+
     /// Личные слова становятся не только неприкосновенными, но и возможными ответами:
-    /// «такпои» → «такопи».
+    /// «такпои» → «такопи». Прошлый список при этом забывается.
     pub fn learn_user_words<'a>(&mut self, words: impl Iterator<Item = &'a String>) {
-        for w in words {
-            let lex = if w.chars().any(is_ru_letter) { &mut self.ru } else { &mut self.en };
+        for (word, freq) in std::mem::take(&mut self.learned).into_iter().rev() {
+            self.lex_of(&word).restore_word(&word, freq);
+        }
+        for word in words {
+            let lex = self.lex_of(word);
             let freq = (f64::from(lex.ln_total()).exp() / 1e6 * USER_WORD_PER_MILLION).max(1.0);
-            lex.add_word(w, freq as u64);
+            let before = lex.extra_freq(word);
+            lex.add_word(word, freq as u64);
+            if lex.extra_freq(word) != before {
+                self.learned.push((word.clone(), before));
+            }
         }
     }
 

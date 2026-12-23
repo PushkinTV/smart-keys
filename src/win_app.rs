@@ -9,15 +9,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -27,8 +28,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority,
-    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
+    CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -37,16 +40,22 @@ use windows_sys::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO,
+    SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_INFO,
     NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     NOTIFYICONDATAW_0, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use smart_keys::config::{load_config, save_config, AppConfig, AppMode};
+use smart_keys::config::{load_config, read_config, save_config, AppMode};
 use smart_keys::corrector::SmartCorrector;
-use smart_keys::engine::{Action, TypingEngine};
+use smart_keys::engine::{Action, TypingEngine, SETTINGS_WINDOW};
+use smart_keys::icon;
 use smart_keys::keyboard_geo::Lang;
+use smart_keys::panel::{self, Command, Effects, Extras};
+use smart_keys::panel_link::{panel_program, FromPanel, PanelLink};
+use smart_keys::system::{self, to_wide};
+
+use crate::Options;
 
 /// Наши нажатия помечены: старшая половина метки говорит, чьи они, младшая — номер.
 const TAG_MASK: usize = !0 << 32;
@@ -57,10 +66,16 @@ const HELD: usize = 0x534B_4548 << 32;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_JOBS: u32 = WM_APP + 2;
 const WM_PUMP: u32 = WM_APP + 3;
+/// Окно настроек что-то прислало.
+const WM_PANEL: u32 = WM_APP + 4;
+/// Программу запустили ещё раз: показать окно настроек.
+const WM_SHOW_PANEL: u32 = WM_APP + 5;
+const WINDOW_CLASS: &str = "SmartKeysHiddenWindowClass";
 const TRAY_UID: u32 = 1;
 const PAUSE_HOTKEY_ID: i32 = 100;
 const HOUSEKEEPING_TIMER: usize = 1;
 const STEP_TIMER: usize = 2;
+const PAUSE_TIMER: usize = 3;
 
 const HOUSEKEEPING_MS: u32 = 10_000;
 /// Пауза между текстом, стиранием и Enter в терминалах и редакторах.
@@ -75,15 +90,11 @@ const HOOK_REFRESH_MS: u64 = 60_000;
 /// После такой паузы за мышью больше не следим, а строку забываем.
 const MOUSE_IDLE_MS: u64 = 60_000;
 
+const ID_PANEL: usize = 1000;
 const ID_ENABLED: usize = 1001;
 const ID_AUTOCORRECT: usize = 1002;
 const ID_LAYOUT: usize = 1003;
-const ID_SYSTEM_LAYOUT: usize = 1004;
-const ID_SECRETS: usize = 1005;
-const ID_SOUND: usize = 1006;
-const ID_FULLSCREEN: usize = 1007;
-const ID_OPEN_CONFIG: usize = 1008;
-const ID_RELOAD_CONFIG: usize = 1009;
+const ID_PAUSE_HOUR: usize = 1004;
 const ID_EXIT: usize = 1010;
 const ID_APP_FULL: usize = 1021;
 const ID_APP_PROSE: usize = 1022;
@@ -92,19 +103,15 @@ const ID_APP_OFF: usize = 1023;
 enum Job {
     WarnSecret(&'static str),
     SaveConfig,
-}
-
-pub struct Options {
-    pub config: PathBuf,
-    pub dicts: PathBuf,
-    pub tray: bool,
-    /// Принимать нажатия от других программ. Нужно только живому тесту.
-    pub accept_injected: bool,
+    /// Показать новое исправление в окне настроек.
+    TellPanel,
 }
 
 struct AppState {
     engine: TypingEngine,
     config_path: PathBuf,
+    /// Когда файл настроек записали в последний раз — мы или человек.
+    config_time: Option<SystemTime>,
     hwnd: HWND,
     hook: HHOOK,
     icon_on: HICON,
@@ -126,6 +133,10 @@ struct AppState {
     watching_mouse: bool,
     /// Горячая клавиша, которую удалось занять; пусто — не удалось.
     hotkey: String,
+    /// Когда кончится временная пауза.
+    pause_until_ms: u64,
+    panel: Option<PanelLink>,
+    panel_pid: u32,
     jobs: Vec<Job>,
 }
 
@@ -137,6 +148,9 @@ thread_local! {
     static OUTBOX: RefCell<Outbox> = RefCell::new(Outbox::default());
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
 }
+
+/// Что прислало окно настроек. Кладёт сюда другой поток, разбираем в своём.
+static FROM_PANEL: Mutex<Vec<FromPanel>> = Mutex::new(Vec::new());
 
 /// Очередь на отправку: замена и нажатия, сделанные, пока она печатается.
 ///
@@ -279,24 +293,6 @@ fn guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
     catch_unwind(AssertUnwindSafe(f)).ok()
 }
 
-/// Пишет в журнал место сбоя — без текста сообщения, где могло бы оказаться
-/// набранное слово.
-fn log_crashes_to(path: PathBuf) {
-    std::panic::set_hook(Box::new(move |info| {
-        let place = info.location().map_or("?".to_string(), |l| format!("{}:{}", l.file(), l.line()));
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "unix {secs}  v{}  {place}", env!("CARGO_PKG_VERSION"));
-        }
-    }));
-}
-
-pub fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
-
 fn copy_wide_into(dst: &mut [u16], s: &str) {
     dst.fill(0);
     let room = dst.len().saturating_sub(1);
@@ -307,32 +303,11 @@ fn copy_wide_into(dst: &mut [u16], s: &str) {
 
 // ── Активное окно ───────────────────────────────────────────────────────────
 
-unsafe fn process_name(hwnd: HWND) -> Option<String> {
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid == 0 {
-        return None;
-    }
-    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-    if process.is_null() {
-        return None;
-    }
-    let mut buf = [0u16; 1024];
-    let mut size = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size);
-    CloseHandle(process);
-    if ok == 0 {
-        return None;
-    }
-    let full = String::from_utf16_lossy(&buf[..size as usize]);
-    full.rsplit('\\').next().filter(|s| !s.is_empty()).map(|s| s.to_lowercase())
-}
-
 /// Замечает смену окна: недописанное слово в другое окно не переносится.
 unsafe fn refresh_foreground() -> HWND {
     let hwnd = GetForegroundWindow();
     if with_state(|st| st.foreground != hwnd as isize) == Some(true) {
-        let mut name = if hwnd.is_null() { None } else { process_name(hwnd) };
+        let mut name = if hwnd.is_null() { None } else { system::window_app(hwnd).map(|(id, _)| id) };
         let console = !hwnd.is_null() && is_console(hwnd);
         with_state(|st| {
             // У консольного окна Windows называет не его программу, а ту, что внутри:
@@ -340,11 +315,14 @@ unsafe fn refresh_foreground() -> HWND {
             if console && st.engine.config.mode_of(name.as_deref()) == AppMode::Full {
                 name = Some("conhost.exe".to_string());
             }
+            if name.as_deref() == Some("smart_keys_settings.exe") {
+                name = Some(SETTINGS_WINDOW.to_string());
+            }
             st.foreground = hwnd as isize;
             st.fullscreen_checked_ms = 0;
             st.engine.on_window_change();
             if let Some(p) = &name {
-                if !matches!(p.as_str(), "explorer.exe" | "shellexperiencehost.exe" | "smart_keys.exe") {
+                if !matches!(p.as_str(), "explorer.exe" | "shellexperiencehost.exe" | "smart_keys.exe" | SETTINGS_WINDOW) {
                     st.last_app = name.clone();
                 }
             }
@@ -738,9 +716,12 @@ unsafe fn on_key(message: u32, key: &KBDLLHOOKSTRUCT, foreign: bool) -> bool {
         if let Action::WarnSecret(label) = &action {
             st.jobs.push(Job::WarnSecret(label));
         }
+        if st.panel.is_some() && matches!(action, Action::Replace { .. }) {
+            st.jobs.push(Job::TellPanel);
+        }
         let watch = !st.watching_mouse && st.engine.is_tracking();
         st.watching_mouse |= watch;
-        let careful = st.engine.config.mode_of(process.as_deref()) == AppMode::ProseOnly;
+        let careful = st.engine.mode_of(process.as_deref()) == AppMode::ProseOnly;
         (action, !st.jobs.is_empty(), watch, st.hwnd, careful)
     }) else {
         MISSED_KEY.set(true);
@@ -810,9 +791,8 @@ unsafe fn stop_watching_mouse() {
 
 // ── Трей и меню ─────────────────────────────────────────────────────────────
 
-/// Рисует иконку-клавиатуру 32×32: зелёная — работает, серая — пауза.
-unsafe fn create_keyboard_icon(r: u8, g: u8, b: u8) -> HICON {
-    let size = 32i32;
+unsafe fn create_icon(look: icon::Tray) -> HICON {
+    let size = GetSystemMetrics(SM_CXSMICON).max(16);
     let mut bmi: BITMAPINFO = zeroed();
     bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = size;
@@ -824,25 +804,9 @@ unsafe fn create_keyboard_icon(r: u8, g: u8, b: u8) -> HICON {
     let mut bits: *mut std::ffi::c_void = null_mut();
     let color = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     if !bits.is_null() {
-        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
-        pixels.fill(0);
-        let fill = (0xFFu32 << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-        let white = 0xFFFF_FFFFu32;
-        for y in 6..26 {
-            for x in 2..30 {
-                let corner = (x <= 3 || x >= 28) && (y <= 7 || y >= 24);
-                if corner {
-                    continue;
-                }
-                let edge = x == 2 || x == 29 || y == 6 || y == 25;
-                let key = (10..=14).contains(&y)
-                    && ((6..=9).contains(&x)
-                        || (12..=15).contains(&x)
-                        || (18..=21).contains(&x)
-                        || (24..=25).contains(&x));
-                let space = (18..=21).contains(&y) && (8..=23).contains(&x);
-                pixels[(y * size + x) as usize] = if edge || key || space { white } else { fill };
-            }
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
+        for (to, from) in pixels.chunks_mut(4).zip(icon::tray(size as u32, look).chunks(4)) {
+            to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
         }
     }
     let mask = CreateBitmap(size, size, 1, 1, null());
@@ -864,7 +828,7 @@ fn hotkey_note(hotkey: &str) -> String {
 unsafe fn update_tray(balloon: Option<&str>) {
     let Some(Some((hwnd, icon, tip, shown))) = with_state(|st| {
         st.tray.then(|| {
-            let on = st.engine.config.enabled;
+            let on = st.engine.is_on();
             let state = if on { "SmartKeys — работает" } else { "SmartKeys — пауза" };
             let tip = format!("{state}{}", hotkey_note(&st.hotkey));
             (st.hwnd, if on { st.icon_on } else { st.icon_off }, tip, st.tray_shown)
@@ -902,8 +866,8 @@ unsafe fn remove_tray(hwnd: HWND) {
 }
 
 unsafe fn show_menu() {
-    let Some((hwnd, cfg, stats, app, hotkey)) = with_state(|st| {
-        (st.hwnd, st.engine.config.clone(), st.engine.stats.clone(), st.last_app.clone(), st.hotkey.clone())
+    let Some((hwnd, cfg, on, app, hotkey)) = with_state(|st| {
+        (st.hwnd, st.engine.config.clone(), st.engine.is_on(), st.last_app.clone(), st.hotkey.clone())
     }) else {
         return;
     };
@@ -915,7 +879,13 @@ unsafe fn show_menu() {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     };
     let menu = CreatePopupMenu();
-    item(menu, ID_ENABLED, &format!("Включено{}", hotkey_note(&hotkey)), cfg.enabled);
+    item(menu, ID_PANEL, "Настройки…", false);
+    SetMenuDefaultItem(menu, ID_PANEL as u32, 0);
+    line(menu);
+    item(menu, ID_ENABLED, &format!("Включено{}", hotkey_note(&hotkey)), on);
+    if on {
+        item(menu, ID_PAUSE_HOUR, "Пауза на час", false);
+    }
     if let Some(app) = &app {
         let mode = cfg.mode_of(Some(app));
         let sub = CreatePopupMenu();
@@ -928,19 +898,7 @@ unsafe fn show_menu() {
     line(menu);
     item(menu, ID_AUTOCORRECT, "Исправлять опечатки", cfg.autocorrect);
     item(menu, ID_LAYOUT, "Исправлять слова в чужой раскладке", cfg.layout_switch);
-    item(menu, ID_SYSTEM_LAYOUT, "…и переключать раскладку окна", cfg.switch_system_layout);
-    item(menu, ID_SECRETS, "Предупреждать о ключах и номерах карт", cfg.secret_guard);
-    item(menu, ID_SOUND, "Звук при предупреждении", cfg.sound_on_secret);
-    item(menu, ID_FULLSCREEN, "Пауза в играх на весь экран", cfg.auto_pause_fullscreen);
     line(menu);
-    let summary = format!(
-        "Исправлено опечаток {}, раскладок {}, отменено {}",
-        stats.typos_fixed, stats.layouts_fixed, stats.reverts
-    );
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&summary).as_ptr());
-    line(menu);
-    item(menu, ID_OPEN_CONFIG, "Открыть config.json", false);
-    item(menu, ID_RELOAD_CONFIG, "Перечитать config.json", false);
     item(menu, ID_EXIT, "Выход", false);
 
     let mut at: POINT = zeroed();
@@ -951,67 +909,165 @@ unsafe fn show_menu() {
     DestroyMenu(menu);
 }
 
+// ── Настройки ───────────────────────────────────────────────────────────────
+
+fn file_time(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn save_state() {
     if let Some((cfg, path)) = with_state(|st| (st.engine.config.clone(), st.config_path.clone())) {
         let _ = save_config(&cfg, &path);
+        let time = file_time(&path);
+        with_state(|st| st.config_time = time);
     }
 }
 
-unsafe fn change_config(f: impl FnOnce(&mut AppConfig, Option<&str>)) {
-    with_state(|st| {
-        let app = st.last_app.clone();
-        f(&mut st.engine.config, app.as_deref());
-        st.engine.forget();
-    });
-    save_state();
+/// Подхватывает правки, сделанные в `config.json` руками.
+unsafe fn reread_config() {
+    let Some((path, known)) = with_state(|st| (st.config_path.clone(), st.config_time)) else { return };
+    let time = file_time(&path);
+    if time.is_none() || time == known {
+        return;
+    }
+    // Файл могли застать недописанным — тогда ждём следующей правки.
+    if let Some(cfg) = read_config(&path) {
+        with_state(|st| st.engine.set_config(cfg));
+        register_hotkey(WINDOW.get());
+        update_tray(None);
+        tell_panel();
+    }
+    with_state(|st| st.config_time = time);
+}
+
+/// Меняет настройку — из меню, с клавиатуры или из окна настроек.
+unsafe fn run_command(command: Command) {
+    let Some(Effects { save, switched, hotkey, autostart, quit, .. }) =
+        with_state(|st| panel::apply(command, &mut st.engine))
+    else {
+        return;
+    };
+    let own = WINDOW.get();
+    if let Some(pause) = switched {
+        KillTimer(own, PAUSE_TIMER);
+        if let Some(left) = pause {
+            let ms = left.as_millis() as u32;
+            with_state(|st| st.pause_until_ms = GetTickCount64() + u64::from(ms));
+            SetTimer(own, PAUSE_TIMER, ms, None);
+        }
+    }
+    if hotkey {
+        register_hotkey(own);
+    }
+    if let Some(on) = autostart {
+        let _ = system::set_autostart(on);
+    }
+    if save {
+        save_state();
+    }
+    if quit {
+        DestroyWindow(own);
+        return;
+    }
     update_tray(None);
+    tell_panel();
+}
+
+// ── Окно настроек ───────────────────────────────────────────────────────────
+
+unsafe fn open_panel() {
+    let Some((open, pid)) = with_state(|st| (st.panel.is_some(), st.panel_pid)) else { return };
+    if open {
+        // Последней щёлкнули по нашей иконке, поэтому право выйти вперёд есть только у
+        // нас; передаём его окну.
+        AllowSetForegroundWindow(pid);
+        with_state(|st| st.panel.as_ref().map(|p| p.send(r#"{"type":"show"}"#.into())));
+        return;
+    }
+    let Ok(own) = std::env::current_exe() else { return };
+    let to = WINDOW.get() as isize;
+    let link = PanelLink::open(panel_program(&own), move |event| {
+        FROM_PANEL.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+        PostMessageW(to as HWND, WM_PANEL, 0, 0);
+    });
+    with_state(|st| st.panel = Some(link));
+}
+
+/// Отправляет окну, если оно открыто, свежее состояние.
+unsafe fn tell_panel() {
+    let now = GetTickCount64();
+    let Some(true) = with_state(|st| st.panel.is_some()) else { return };
+    let autostart = system::autostart();
+    with_state(|st| {
+        let left = st.engine.paused.then(|| Duration::from_millis(st.pause_until_ms.saturating_sub(now)));
+        let extras = Extras {
+            hotkey_ok: !st.hotkey.is_empty(),
+            pause_left: left,
+            autostart,
+            last_app: st.last_app.clone(),
+            config: st.config_path.clone(),
+            ..Extras::default()
+        };
+        let line = panel::state(&st.engine, &extras);
+        st.panel.as_ref().map(|p| p.send(line))
+    });
+}
+
+unsafe fn on_panel() {
+    let events = std::mem::take(&mut *FROM_PANEL.lock().unwrap_or_else(|e| e.into_inner()));
+    for event in events {
+        match event {
+            FromPanel::Started(pid) => {
+                AllowSetForegroundWindow(pid);
+                with_state(|st| st.panel_pid = pid);
+            }
+            FromPanel::Line(line) => {
+                if let Ok(command) = serde_json::from_str::<Command>(&line) {
+                    run_command(command);
+                }
+            }
+            FromPanel::Closed(why) => {
+                with_state(|st| {
+                    st.panel = None;
+                    st.engine.trying = false;
+                });
+                if why.is_some() {
+                    update_tray(Some("Окно настроек не открылось. Настройки можно поменять в config.json рядом с программой."));
+                }
+            }
+        }
+    }
 }
 
 unsafe fn on_command(hwnd: HWND, id: usize) {
-    match id {
-        ID_ENABLED => change_config(|c, _| c.enabled = !c.enabled),
-        ID_AUTOCORRECT => change_config(|c, _| c.autocorrect = !c.autocorrect),
-        ID_LAYOUT => change_config(|c, _| c.layout_switch = !c.layout_switch),
-        ID_SYSTEM_LAYOUT => change_config(|c, _| c.switch_system_layout = !c.switch_system_layout),
-        ID_SECRETS => change_config(|c, _| c.secret_guard = !c.secret_guard),
-        ID_SOUND => change_config(|c, _| c.sound_on_secret = !c.sound_on_secret),
-        ID_FULLSCREEN => change_config(|c, _| c.auto_pause_fullscreen = !c.auto_pause_fullscreen),
-        ID_APP_FULL | ID_APP_PROSE | ID_APP_OFF => change_config(|c, app| {
+    let Some((cfg, on, app)) =
+        with_state(|st| (st.engine.config.clone(), st.engine.is_on(), st.last_app.clone()))
+    else {
+        return;
+    };
+    let flag = |name, on| Command::Flag { name, on };
+    let command = match id {
+        ID_PANEL => return open_panel(),
+        ID_ENABLED => Command::Enable { on: !on },
+        ID_PAUSE_HOUR => Command::Pause { minutes: 60 },
+        ID_AUTOCORRECT => flag(panel::Flag::Autocorrect, !cfg.autocorrect),
+        ID_LAYOUT => flag(panel::Flag::LayoutSwitch, !cfg.layout_switch),
+        ID_APP_FULL | ID_APP_PROSE | ID_APP_OFF => {
             let mode = match id {
                 ID_APP_FULL => AppMode::Full,
                 ID_APP_PROSE => AppMode::ProseOnly,
                 _ => AppMode::Off,
             };
-            if let Some(app) = app {
-                c.set_mode(app, mode);
-            }
-        }),
-        ID_OPEN_CONFIG => {
-            save_state();
-            if let Some(path) = with_state(|st| st.config_path.clone()) {
-                ShellExecuteW(
-                    null_mut(),
-                    to_wide("open").as_ptr(),
-                    to_wide(&path.to_string_lossy()).as_ptr(),
-                    null(),
-                    null(),
-                    SW_SHOWNORMAL,
-                );
-            }
-        }
-        ID_RELOAD_CONFIG => {
-            if let Some(path) = with_state(|st| st.config_path.clone()) {
-                let cfg = load_config(&path);
-                with_state(|st| st.engine.set_config(cfg));
-                register_hotkey(hwnd);
-                update_tray(None);
-            }
+            let Some(app) = app else { return };
+            Command::Mode { app, mode }
         }
         ID_EXIT => {
             DestroyWindow(hwnd);
+            return;
         }
-        _ => {}
-    }
+        _ => return,
+    };
+    run_command(command);
 }
 
 // ── Горячая клавиша ─────────────────────────────────────────────────────────
@@ -1056,10 +1112,11 @@ unsafe fn register_hotkey(hwnd: HWND) {
 
 unsafe fn run_jobs() {
     let jobs = with_state(|st| std::mem::take(&mut st.jobs)).unwrap_or_default();
-    let mut save = false;
+    let (mut save, mut tell) = (false, false);
     for job in jobs {
         match job {
             Job::SaveConfig => save = true,
+            Job::TellPanel => tell = true,
             Job::WarnSecret(label) => {
                 if with_state(|st| st.engine.config.sound_on_secret) == Some(true) {
                     MessageBeep(MB_ICONEXCLAMATION);
@@ -1071,9 +1128,13 @@ unsafe fn run_jobs() {
     if save {
         save_state();
     }
+    if save || tell {
+        tell_panel();
+    }
 }
 
 unsafe fn housekeeping() {
+    reread_config();
     let now = GetTickCount64();
     let Some((idle, hook_age, old, tray_missing, watching)) = with_state(|st| {
         (
@@ -1115,7 +1176,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_JOBS => run_jobs(),
         WM_TIMER if wparam == HOUSEKEEPING_TIMER => housekeeping(),
         WM_TIMER if wparam == STEP_TIMER => pump(),
+        WM_TIMER if wparam == PAUSE_TIMER => run_command(Command::Enable { on: true }),
         WM_PUMP => pump(),
+        WM_PANEL => on_panel(),
+        WM_SHOW_PANEL => open_panel(),
         WM_INPUT => {
             if is_click(lparam) {
                 stop_watching_mouse();
@@ -1124,13 +1188,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_TRAY => match (lparam & 0xFFFF) as u32 {
             WM_RBUTTONUP => show_menu(),
-            WM_LBUTTONDBLCLK => on_command(hwnd, ID_ENABLED),
+            WM_LBUTTONUP => open_panel(),
             _ => {}
         },
         WM_HOTKEY if wparam as i32 == PAUSE_HOTKEY_ID => on_command(hwnd, ID_ENABLED),
         WM_COMMAND => on_command(hwnd, wparam & 0xFFFF),
         WM_DESTROY => {
             KillTimer(hwnd, HOUSEKEEPING_TIMER);
+            KillTimer(hwnd, PAUSE_TIMER);
             UnregisterHotKey(hwnd, PAUSE_HOTKEY_ID);
             stop_watching_mouse();
             remove_tray(hwnd);
@@ -1151,8 +1216,38 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
     0
 }
 
+/// Просит уже работающую программу открыть окно настроек.
+unsafe fn wake_running() {
+    let running = FindWindowW(to_wide(WINDOW_CLASS).as_ptr(), null());
+    if !running.is_null() {
+        let mut pid = 0;
+        GetWindowThreadProcessId(running, &mut pid);
+        AllowSetForegroundWindow(pid);
+        PostMessageW(running, WM_SHOW_PANEL, 0, 0);
+    }
+}
+
+pub fn complain(text: &str) {
+    let (text, title) = (to_wide(text), to_wide("SmartKeys"));
+    unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+}
+
 pub fn run(options: Options) -> Result<(), String> {
-    log_crashes_to(options.config.with_file_name("smart_keys_crash.log"));
+    let mut mutex = null_mut();
+    if options.single {
+        // Имя прежнее: новая версия не запустится рядом со старой.
+        unsafe {
+            mutex = CreateMutexW(null(), 1, to_wide("Local\\SmartKeys_SingleInstance_v1").as_ptr());
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if !options.hidden {
+                    wake_running();
+                }
+                return Ok(());
+            }
+        }
+        system::renew_autostart();
+    }
+    let show_panel = !options.hidden && options.tray;
     let config = load_config(&options.config);
     let corrector = SmartCorrector::load_default(&options.dicts);
     let ready = corrector.is_ready();
@@ -1161,10 +1256,12 @@ pub fn run(options: Options) -> Result<(), String> {
     unsafe {
         // Клавиатура ждёт ответа перехватчика: под нагрузкой он не должен стоять в очереди.
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // Иначе на экране с увеличением иконка и меню будут размытыми.
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         TASKBAR_CREATED.set(RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()));
 
         let instance: HINSTANCE = GetModuleHandleW(null());
-        let class = to_wide("SmartKeysHiddenWindowClass");
+        let class = to_wide(WINDOW_CLASS);
         let mut wc: WNDCLASSW = zeroed();
         wc.lpfnWndProc = Some(wnd_proc);
         wc.hInstance = instance;
@@ -1187,11 +1284,12 @@ pub fn run(options: Options) -> Result<(), String> {
         let now = GetTickCount64();
         let state = AppState {
             engine,
+            config_time: file_time(&options.config),
             config_path: options.config,
             hwnd,
             hook,
-            icon_on: create_keyboard_icon(0x16, 0xA3, 0x4A),
-            icon_off: create_keyboard_icon(0x64, 0x74, 0x8B),
+            icon_on: create_icon(icon::Tray::On),
+            icon_off: create_icon(icon::Tray::Paused),
             tray: options.tray,
             tray_shown: false,
             accept_injected: options.accept_injected,
@@ -1206,6 +1304,9 @@ pub fn run(options: Options) -> Result<(), String> {
             fullscreen_checked_ms: 0,
             watching_mouse: false,
             hotkey: String::new(),
+            pause_until_ms: 0,
+            panel: None,
+            panel_pid: 0,
             jobs: Vec::new(),
         };
         STATE.with(|c| *c.borrow_mut() = Some(state));
@@ -1215,11 +1316,17 @@ pub fn run(options: Options) -> Result<(), String> {
         }
         update_tray((!ready).then_some("Не найден словарь ru.skd — исправлять нечем"));
         SetTimer(hwnd, HOUSEKEEPING_TIMER, HOUSEKEEPING_MS, None);
+        if show_panel {
+            open_panel();
+        }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if !mutex.is_null() {
+            CloseHandle(mutex);
         }
     }
     Ok(())

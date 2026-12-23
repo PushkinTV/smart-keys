@@ -98,6 +98,21 @@ impl Lexicon {
         }
     }
 
+    /// Частота слова, добавленного через `add_word`.
+    pub fn extra_freq(&self, word: &str) -> Option<u64> {
+        self.extra.get(&encode(word.trim(), self.lang)?).copied()
+    }
+
+    /// Возвращает добавленному слову прежнюю частоту; `None` — убирает его.
+    pub fn restore_word(&mut self, word: &str, freq: Option<u64>) {
+        let Some(w) = encode(word.trim(), self.lang) else { return };
+        let old = match freq {
+            Some(f) => self.extra.insert(w, f),
+            None => self.extra.remove(&w),
+        };
+        self.extra_total = self.extra_total - old.unwrap_or(0) + freq.unwrap_or(0);
+    }
+
     pub fn len(&self) -> usize {
         self.fst_words + self.extra.len()
     }

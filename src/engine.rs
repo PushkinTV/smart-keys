@@ -5,11 +5,13 @@
 //! стрелка, вставка из буфера, смена окна — и память о строке стирается, потому что
 //! иначе он удалил бы чужой текст.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::time::Instant;
 
 use crate::config::{AppConfig, AppMode};
 use crate::corrector::{core_of, Correction, CorrectionKind, Ctx, Settings, SmartCorrector};
 use crate::keyboard_geo::{detect_script, is_en_letter, is_ru_letter, switch_layout, Lang, Script};
+use crate::model::Params;
 use crate::secrets_guard::detect_secrets;
 
 /// Сколько символов слева от курсора помним.
@@ -17,6 +19,10 @@ const LINE_LIMIT: usize = 200;
 /// К исправленному слову возвращаются мышью почти сразу. Дальше та же опечатка —
 /// просто новая опечатка, а не отказ от исправления.
 const RETURN_LIMIT: usize = 40;
+/// Сколько последних исправлений показывать в окне настроек.
+const RECENT_LIMIT: usize = 30;
+/// Под этим именем оболочка сообщает о собственном окне настроек.
+pub const SETTINGS_WINDOW: &str = "smart_keys_settings";
 
 /// Русские слова в одну-две буквы, которые переводим вслед за соседом:
 /// «z gjitk» → «я пошел», хотя одиночное «z» ничего не доказывает.
@@ -51,6 +57,19 @@ pub struct SessionStats {
     pub secrets_warned: u32,
 }
 
+/// Исправление, как его видно в окне настроек. Живёт только в памяти.
+#[derive(Debug, Clone)]
+pub struct Recent {
+    pub typed: String,
+    pub fixed: String,
+    /// Слово, которое изменилось: его и защищать, если исправление не понравилось.
+    pub word: String,
+    pub kind: CorrectionKind,
+    pub app: Option<String>,
+    pub at: Instant,
+    pub undone: bool,
+}
+
 #[derive(Debug, Clone)]
 struct LastFix {
     /// Что было на экране до правки и что стало (обе строки вместе с пробелом).
@@ -65,6 +84,13 @@ pub struct TypingEngine {
     pub config: AppConfig,
     pub stats: SessionStats,
     pub config_dirty: bool,
+    /// Временная пауза: в настройки не записывается, после перезапуска её нет.
+    pub paused: bool,
+    /// В окне настроек открыто поле, где можно попробовать исправления. Остальные его
+    /// поля — для слов, которые как раз нельзя менять.
+    pub trying: bool,
+    /// Последние исправления, новые впереди.
+    pub recent: VecDeque<Recent>,
     /// Текст слева от курсора — ровно то, что сейчас на экране.
     line: Vec<char>,
     /// Левее `line` точно ничего нет: первое слово не может оказаться обрывком.
@@ -108,6 +134,9 @@ impl TypingEngine {
             config,
             stats: SessionStats::default(),
             config_dirty: false,
+            paused: false,
+            trying: false,
+            recent: VecDeque::new(),
             line: Vec::with_capacity(LINE_LIMIT + 1),
             from_start: true,
             wrong_layout: false,
@@ -119,16 +148,36 @@ impl TypingEngine {
             user_words: HashSet::new(),
             warned: HashSet::new(),
         };
-        engine.refresh_words();
+        engine.refresh();
         engine
     }
 
     pub fn set_config(&mut self, config: AppConfig) {
         self.config = config;
+        self.refresh();
+    }
+
+    /// Исправляет ли программа что-нибудь прямо сейчас.
+    pub fn is_on(&self) -> bool {
+        self.config.enabled && !self.paused
+    }
+
+    /// Что делать в этой программе.
+    pub fn mode_of(&self, process: Option<&str>) -> AppMode {
+        match process {
+            Some(SETTINGS_WINDOW) if !self.trying => AppMode::Off,
+            Some(SETTINGS_WINDOW) => AppMode::Full,
+            _ => self.config.mode_of(process),
+        }
+    }
+
+    /// Учитывает изменения в настройках: личные слова и смелость.
+    pub fn refresh(&mut self) {
+        self.corrector.params.threshold =
+            Params::default().threshold + self.config.boldness.threshold_shift();
         self.refresh_words();
     }
 
-    /// Перечитывает личные слова из настроек.
     fn refresh_words(&mut self) {
         self.user_words = self.config.user_words_set();
         // Слово, попавшее в белый список после откатов, могло быть и опечаткой, которую
@@ -157,6 +206,13 @@ impl TypingEngine {
         self.fixes.extend(last.map(|(_, word)| (0, word)));
     }
 
+    /// Курсор точно в начале пустого поля: первое слово — не обрывок.
+    pub fn start_line(&mut self) {
+        self.forget();
+        self.fixes.clear();
+        self.from_start = true;
+    }
+
     pub fn reset_buffer(&mut self) {
         self.forget();
     }
@@ -178,12 +234,12 @@ impl TypingEngine {
     }
 
     pub fn is_excluded(&self, process: Option<&str>) -> bool {
-        self.config.mode_of(process) == AppMode::Off
+        self.mode_of(process) == AppMode::Off
     }
 
     pub fn on_char(&mut self, ch: char, process: Option<&str>) -> Action {
-        let mode = self.config.mode_of(process);
-        if !self.config.enabled || mode == AppMode::Off {
+        let mode = self.mode_of(process);
+        if !self.is_on() || mode == AppMode::Off {
             self.forget();
             return Action::None;
         }
@@ -285,6 +341,7 @@ impl TypingEngine {
             // Стёр исправление и набрал своё заново: значит, так и надо.
             self.fixes.remove(i);
             self.stats.reverts += 1;
+            self.mark_undone(&word);
             self.count_refusal(&word);
             self.wrong_layout = false;
             self.frozen = true;
@@ -297,7 +354,7 @@ impl TypingEngine {
         let fix = self.decide(&token, start, trigger, mode, process);
         self.frozen = false;
         match fix {
-            Some(fix) => self.apply(fix, trigger),
+            Some(fix) => self.apply(fix, trigger, process),
             None => {
                 self.wrong_layout = false;
                 self.push(trigger);
@@ -398,7 +455,13 @@ impl TypingEngine {
         (fix.switch_to == Some(Lang::Ru) && fix.original == word).then_some(fix.corrected)
     }
 
-    fn apply(&mut self, fix: Correction, trigger: char) -> Action {
+    fn mark_undone(&mut self, word: &str) {
+        if let Some(fix) = self.recent.iter_mut().find(|f| f.word == word) {
+            fix.undone = true;
+        }
+    }
+
+    fn apply(&mut self, fix: Correction, trigger: char, process: Option<&str>) -> Action {
         let reason = match fix.kind {
             CorrectionKind::Typo => "typo",
             CorrectionKind::Layout => "layout",
@@ -419,6 +482,16 @@ impl TypingEngine {
         let from = self.line.len() - fix.original.chars().count();
         self.fixes.push((from + at, word.clone()));
         self.since_fix = 0;
+        self.recent.truncate(RECENT_LIMIT - 1);
+        self.recent.push_front(Recent {
+            typed: fix.original.clone(),
+            fixed: fix.corrected.clone(),
+            word: word.clone(),
+            kind: fix.kind,
+            app: process.map(str::to_string),
+            at: Instant::now(),
+            undone: false,
+        });
         self.last_fix = Some(LastFix {
             before,
             after: after.clone(),
@@ -454,12 +527,13 @@ impl TypingEngine {
     }
 
     pub fn on_backspace(&mut self, process: Option<&str>) -> Action {
-        if !self.config.enabled || self.is_excluded(process) {
+        if !self.is_on() || self.is_excluded(process) {
             self.forget();
             return Action::None;
         }
         if let Some(fix) = self.last_fix.take() {
             self.stats.reverts += 1;
+            self.mark_undone(&fix.word);
             self.pending_revert = Some(fix.word);
             self.wrong_layout = false;
             self.frozen = true;

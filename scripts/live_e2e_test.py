@@ -215,7 +215,7 @@ class Copy:
         base = dict(version=2, sound_on_secret=False, pause_hotkey="", auto_pause_fullscreen=False)
         self.path.write_text(json.dumps({**base, **config}, ensure_ascii=False), encoding="utf-8")
         self.proc = subprocess.Popen([str(exe), "--config", str(self.path), "--dicts", str(DICTS),
-                                      "--no-mutex", "--accept-injected"])
+                                      "--hidden", "--no-mutex", "--accept-injected"])
         for _ in range(100):
             time.sleep(0.1)
             self.hwnd = own_window(self.proc.pid)
