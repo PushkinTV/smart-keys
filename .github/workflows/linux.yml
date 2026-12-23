@@ -2,7 +2,7 @@ name: Linux
 
 on:
   push:
-    branches: [main, 'v*', 'port/linux*']
+    branches: [main, 'v*']
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 

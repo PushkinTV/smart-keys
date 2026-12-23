@@ -2,7 +2,7 @@ name: macOS
 
 on:
   push:
-    branches: [main, 'v*', port/macos]
+    branches: [main, 'v*']
     paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 
@@ -46,13 +46,18 @@ jobs:
       - name: Tests
         run: cargo test --profile quick --no-default-features
 
-  # Старее пятнадцатой macOS у GitHub машин нет.
+  # Старее пятнадцатой macOS у GitHub машин нет, а с двадцать седьмой их мало. Бывает, что машина
+  # не находится совсем, и тогда весь прогон считается упавшим. Поэтому на ней проверяются только
+  # ветки выпусков, а в остальное время — по кнопке.
   live:
     needs: app
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-15, macos-15-intel, xcode-27]
+        os: >-
+          ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && '["macos-26", "macos-15", "macos-15-intel"]'
+          || '["macos-26", "macos-15", "macos-15-intel", "xcode-27"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     continue-on-error: ${{ github.ref != 'refs/heads/main' }}
