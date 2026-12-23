@@ -40,24 +40,30 @@ def read(path):
         return None
 
 
+def wait_for(path):
+    """Первый запуск Node на холодной машине занимает и десять секунд."""
+    for _ in range(400):
+        if found := read(path):
+            return found
+        time.sleep(0.1)
+    raise RuntimeError("терминал не ответил")
+
+
 class Terminal:
     def __init__(self, live, kind, folder):
         self.live, self.user32 = live, live.user32
         who, self.out = Path(folder) / "who.json", Path(folder) / "input.json"
         host = ["wt.exe", "-w", "new", "--title", "SmartKeys test"] if kind == "wt" else ["conhost.exe"]
         subprocess.Popen(host + [sys.executable, __file__, "--inside", str(who), str(self.out)])
-        for _ in range(150):
-            time.sleep(0.1)
-            if hwnd := read(who):
-                break
-        assert hwnd, "терминал не ответил"
+        hwnd = wait_for(who)
         cls = ctypes.create_unicode_buffer(100)
         self.user32.GetClassNameW(hwnd, cls, 100)
         assert cls.value in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"), cls.value
         self.hwnd = hwnd
         live.MINE.add(hwnd)
         self.user32.SetWindowPos(hwnd, -1, 200, 160, 900, 400, 0x40)
-        time.sleep(1.5)
+        wait_for(self.out)
+        time.sleep(0.5)
         r = wt.RECT()
         self.user32.GetWindowRect(hwnd, ctypes.byref(r))
         live.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
@@ -69,7 +75,7 @@ class Terminal:
         last, same = None, 0
         while same < 4:
             time.sleep(0.1)
-            now = read(self.out) or {"line": "", "chunks": [], "stalls": 0}
+            now = read(self.out) or {"line": "", "chunks": []}
             same = same + 1 if now == last else 0
             last = now
         return last
@@ -113,12 +119,12 @@ def scenario(live, terminal, check):
         live.key("back")
     check("Backspace вернул слово", terminal.typed(undo, "ru"), "првиет ")
 
-    got = terminal.input()
+    chunks = terminal.input()["chunks"]
+    fair = [c["text"] for c in chunks if not c["late"]]
+    note = f"кусков {len(fair)}, ещё {len(chunks) - len(fair)} не в счёт: читатель замирал"
     erasing = "\x7f\b"
-    mixed = [c for c in got["chunks"] if set(c) & set(erasing) and c.strip(erasing)]
-    # Если замирал сам читатель, куски слиплись не по вине SmartKeys.
-    check(f"стирание не смешано с буквами (читатель замирал {got['stalls']} раз)", mixed, [])
-    check("Enter не слипся с текстом", [c for c in got["chunks"] if "\r" in c and len(c) > 1], [])
+    check(f"стирание не смешано с буквами ({note})", [c for c in fair if set(c) & set(erasing) and c.strip(erasing)], [])
+    check("Enter не слипся с текстом", [c for c in fair if "\r" in c and len(c) > 1], [])
 
 
 def main():
