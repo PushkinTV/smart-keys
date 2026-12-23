@@ -1,0 +1,25 @@
+# Английские слова, которых нет в словаре Hunspell: айти, нейросети, сервисы.
+# Нужны, чтобы узнавать их в чужой раскладке («пшергиб» → «github») и не путать с опечаткой.
+[= 20000]
+github gitlab npm npx pnpm vscode config configs async await localhost frontend backend docker kubernetes kubectl
+nginx redis postgres postgresql mysql sqlite mongodb graphql json yaml toml xml html css javascript typescript nodejs
+react nextjs vite webpack tailwind django flask fastapi numpy pandas matplotlib jupyter pytorch tensorflow sklearn
+claude anthropic openai chatgpt gpt opus sonnet haiku gemini deepseek copilot cursor codex mcp llm rag prompt prompts
+token tokens api apis sdk cli gui url urls uri http https ssh ssl tls vpn vps dns dhcp tcp udp ip ipv4 wifi bluetooth
+telegram whatsapp youtube instagram tiktok discord slack notion obsidian figma photoshop autocad excel word powerpoint
+windows linux ubuntu debian macos android ios chrome firefox safari edge powershell bash cmd exe dll zip rar pdf docx
+xlsx pptx csv txt png jpg jpeg svg gif mp3 mp4 readme changelog repo repos commit commits merge rebase pull push branch
+bugfix hotfix deploy deployment devops ci cd localhost dev prod env venv pip conda poetry cargo rustc rustup wasm
+kernel gpu cpu ram ssd hdd usb hdmi bios uefi nvidia cuda rtx amd ryzen intel tauri electron webview regex
+takopi antigravity polymarket kaspa bitcoin ethereum crypto wallet steam epic valorant dota
+login logout username email gmail outlook yandex mail online offline app apps plugin plugins widget hotkey autocorrect
+smartkeys workflow workflows subagent subagents changelog timestamp timeouts screenshot screenshots
+inline inlined inlining inlines roundtrip roundtrips significand lexicographically destructuring accessor accessors
+deduplication deduplicate executables intrinsics rustacean rustaceans serialize deserialize serializer deserializer
+runtime namespace namespaces boolean booleans tuple tuples struct structs enum enums mutex mutexes iterator iterators
+iterable refactor refactored refactoring lint linter linting formatter parser parsers tokenizer tokenize lexer compiler
+unwrap nullable overflow underflow bitmask bitwise endian lifecycle middleware callback callbacks hostname username
+# Теги HTML и короткие имена: без них «<kbd» принималось за чужую раскладку.
+[= 3000]
+div span img kbd svg nav btn href src param params pre sup sub thead tbody tfoot colspan rowspan textarea iframe noscript hr br li ul ol dl dt dd td tr th
+pth pyc utf ascii stdin stdout stderr

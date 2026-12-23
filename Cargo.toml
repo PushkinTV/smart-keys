@@ -1,7 +1,8 @@
 [package]
 name = "smart_keys"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
+default-run = "smart_keys"
 description = "Локальная утилита автокоррекции RU/EN, переключения раскладки и защиты от утечек для Windows"
 
 [dependencies]
@@ -16,6 +17,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -26,4 +29,3 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"

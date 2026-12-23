@@ -1,18 +1,43 @@
-use crate::config::AppConfig;
-use crate::corrector::{CorrectionKind, SmartCorrector};
-use crate::keyboard_geo::{detect_script, is_extra_layout_char, Lang, Script};
-use crate::secrets_guard::detect_secrets;
+//! Движок набора: помнит, что стоит слева от курсора, и на границе слова решает,
+//! надо ли его исправить. От Windows не зависит — весь ввод приходит через методы.
+//!
+//! Главное правило: править можно только то, что движок видел сам. Щелчок мышью,
+//! стрелка, вставка из буфера, смена окна — и память о строке стирается, потому что
+//! иначе он удалил бы чужой текст.
+
 use std::collections::HashSet;
+
+use crate::config::{AppConfig, AppMode};
+use crate::corrector::{core_of, Correction, CorrectionKind, Ctx, Settings, SmartCorrector};
+use crate::keyboard_geo::{detect_script, is_en_letter, is_ru_letter, switch_layout, Lang, Script};
+use crate::secrets_guard::detect_secrets;
+
+/// Сколько символов слева от курсора помним.
+const LINE_LIMIT: usize = 200;
+/// К исправленному слову возвращаются мышью почти сразу. Дальше та же опечатка —
+/// просто новая опечатка, а не отказ от исправления.
+const RETURN_LIMIT: usize = 40;
+
+/// Русские слова в одну-две буквы, которые переводим вслед за соседом:
+/// «z gjitk» → «я пошел», хотя одиночное «z» ничего не доказывает.
+const RU_TINY: &[&str] = &[
+    "у", "в", "и", "с", "о", "я", "к", "а", "не", "на", "по", "за", "из", "от", "до", "то", "да",
+    "но", "ты", "мы", "вы", "он", "их", "им", "бы", "ли", "же", "ну", "ни", "со", "об", "ей",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
     Replace {
+        /// Сколько символов стереть перед курсором и что напечатать вместо них.
+        /// Нажатую клавишу (пробел, Enter) текст уже включает.
         backspaces: usize,
         insert_text: String,
         original: String,
         corrected: String,
         reason: &'static str,
+        /// На какой язык переключить раскладку окна.
+        switch_to: Option<Lang>,
     },
     WarnSecret(&'static str),
 }
@@ -28,9 +53,11 @@ pub struct SessionStats {
 
 #[derive(Debug, Clone)]
 struct LastFix {
-    original: String,
-    corrected: String,
-    trigger: char,
+    /// Что было на экране до правки и что стало (обе строки вместе с пробелом).
+    before: String,
+    after: String,
+    word: String,
+    back_to: Option<Lang>,
 }
 
 pub struct TypingEngine {
@@ -38,283 +65,418 @@ pub struct TypingEngine {
     pub config: AppConfig,
     pub stats: SessionStats,
     pub config_dirty: bool,
-    word_buf: Vec<char>,
-    line_buf: String,
-    prev_word: Option<(String, char)>, // (слово без пробела, разделитель после него)
-    prev_lang: Option<Lang>,
+    /// Текст слева от курсора — ровно то, что сейчас на экране.
+    line: Vec<char>,
+    /// Левее `line` точно ничего нет: первое слово не может оказаться обрывком.
+    from_start: bool,
+    /// Последнее слово пришлось переводить из чужой раскладки.
+    wrong_layout: bool,
+    /// Последнее слово человек вернул сам: больше его не трогаем.
+    frozen: bool,
     last_fix: Option<LastFix>,
-    last_warned_secrets: HashSet<&'static str>,
+    /// Откат, который ещё может оказаться простым стиранием.
+    pending_revert: Option<String>,
+    /// Что исправлено в этом сообщении: где стоит слово и каким оно было. Если его
+    /// стёрли и на том же месте набрали прежнее — исправление не понравилось.
+    fixes: Vec<(usize, String)>,
+    /// Сколько символов набрано после последнего исправления.
+    since_fix: usize,
+    user_words: HashSet<String>,
+    warned: HashSet<&'static str>,
+}
+
+/// Какое из слов правка изменила и где оно стоит внутри неё: по нему считаются отказы.
+fn changed_word(fix: &Correction) -> (String, usize) {
+    let old: Vec<&str> = fix.original.split(' ').collect();
+    let new: Vec<&str> = fix.corrected.split(' ').collect();
+    let last = old.len() - 1;
+    if old.len() != new.len() {
+        return (core_of(old[last]), 0);
+    }
+    // В чужой раскладке короткие слова переводятся вслед за последним, главное — оно.
+    let i = match fix.kind {
+        CorrectionKind::Layout => last,
+        _ => old.iter().zip(&new).position(|(a, b)| a != b).unwrap_or(last),
+    };
+    (core_of(old[i]), new[..i].iter().map(|w| w.chars().count() + 1).sum())
 }
 
 impl TypingEngine {
     pub fn new(corrector: SmartCorrector, config: AppConfig) -> Self {
-        Self {
+        let mut engine = Self {
             corrector,
             config,
             stats: SessionStats::default(),
             config_dirty: false,
-            word_buf: Vec::with_capacity(32),
-            line_buf: String::with_capacity(180),
-            prev_word: None,
-            prev_lang: None,
+            line: Vec::with_capacity(LINE_LIMIT + 1),
+            from_start: true,
+            wrong_layout: false,
+            frozen: false,
             last_fix: None,
-            last_warned_secrets: HashSet::new(),
-        }
+            pending_revert: None,
+            fixes: Vec::new(),
+            since_fix: 0,
+            user_words: HashSet::new(),
+            warned: HashSet::new(),
+        };
+        engine.refresh_words();
+        engine
+    }
+
+    pub fn set_config(&mut self, config: AppConfig) {
+        self.config = config;
+        self.refresh_words();
+    }
+
+    /// Перечитывает личные слова из настроек.
+    fn refresh_words(&mut self) {
+        self.user_words = self.config.user_words_set();
+        // Слово, попавшее в белый список после откатов, могло быть и опечаткой, которую
+        // не захотели править. Предлагать как исправление можно только вписанные руками.
+        let manual: Vec<String> = self
+            .user_words
+            .iter()
+            .filter(|w| !self.config.revert_counts.contains_key(*w))
+            .cloned()
+            .collect();
+        self.corrector.learn_user_words(manual.iter());
+    }
+
+    /// Что слева от курсора — больше неизвестно.
+    pub fn forget(&mut self) {
+        self.line.clear();
+        self.from_start = false;
+        self.wrong_layout = false;
+        self.frozen = false;
+        self.last_fix = None;
+        self.pending_revert = None;
+        // Вернулся к слову мышью или стрелками: место неизвестно, но это последнее
+        // исправление и первое же набранное слово.
+        let last = self.fixes.pop().filter(|_| self.since_fix <= RETURN_LIMIT);
+        self.fixes.clear();
+        self.fixes.extend(last.map(|(_, word)| (0, word)));
     }
 
     pub fn reset_buffer(&mut self) {
-        self.word_buf.clear();
-        self.last_fix = None;
-        self.prev_word = None;
+        self.forget();
     }
 
     pub fn on_window_change(&mut self) {
-        self.reset_buffer();
-        self.line_buf.clear();
-        self.prev_lang = None;
-        self.last_warned_secrets.clear();
+        self.forget();
+        self.fixes.clear();
+        self.warned.clear();
+    }
+
+    /// Стрелки, Home, щелчок мышью, Ctrl+V: курсор мог оказаться где угодно.
+    pub fn on_navigation(&mut self) {
+        self.forget();
+    }
+
+    /// Есть ли что помнить: пока нет, следить за мышью незачем.
+    pub fn is_tracking(&self) -> bool {
+        !self.line.is_empty() || self.last_fix.is_some()
     }
 
     pub fn is_excluded(&self, process: Option<&str>) -> bool {
-        let Some(p) = process else { return false };
-        let low = p.to_lowercase();
-        self.config
-            .excluded_processes
-            .iter()
-            .any(|e| e.trim().to_lowercase() == low)
+        self.config.mode_of(process) == AppMode::Off
     }
 
     pub fn on_char(&mut self, ch: char, process: Option<&str>) -> Action {
-        if !self.config.enabled || self.is_excluded(process) {
-            self.reset_buffer();
+        let mode = self.config.mode_of(process);
+        if !self.config.enabled || mode == AppMode::Off {
+            self.forget();
             return Action::None;
         }
-
-        if ch == '\r' || ch == '\n' {
-            self.line_buf.clear();
-            self.last_warned_secrets.clear();
-        } else {
-            self.line_buf.push(ch);
-            // держим окно ~160 символов
-            if self.line_buf.chars().count() > 160 {
-                let skip = self.line_buf.chars().count() - 160;
-                if let Some((byte_idx, _)) = self.line_buf.char_indices().nth(skip) {
-                    self.line_buf.drain(..byte_idx);
-                }
-            }
+        // Печатает дальше — значит, вернул слово осознанно, а не начал его стирать.
+        if let Some(word) = self.pending_revert.take() {
+            self.count_refusal(&word);
         }
-
         self.last_fix = None;
+        self.since_fix += 1;
 
-        if self.config.secret_guard {
-            for label in detect_secrets(&self.line_buf) {
-                if !self.last_warned_secrets.contains(&label) {
-                    self.last_warned_secrets.insert(label);
-                    self.stats.secrets_warned += 1;
-                    self.word_buf.clear();
-                    return Action::WarnSecret(label);
-                }
-            }
-        }
-
-        if matches!(
-            ch,
-            ' ' | '\t' | '\n' | '\r' | '!' | '?' | ')' | '}' | ']' | '»' | '—' | '…'
-        ) {
-            if self.word_buf.is_empty() {
-                self.prev_word = None;
-                return Action::None;
-            }
-            let raw: String = self.word_buf.iter().collect();
-            self.word_buf.clear();
-
-            let user_words = self.config.user_words_set();
-
-            // 0. Если предыдущее + текущее дают точное слово из словаря (напр. "слово сочетаний" -> "словосочетаний"),
-            // склеиваем ДО одиночного исправления (иначе "сочетаний" может исправиться в "сочетание").
-            if self.config.autocorrect && !user_words.contains(&raw.to_lowercase()) {
-                if let Some((ref prev, sep)) = self.prev_word.clone() {
-                    if sep == ' '
-                        && prev.chars().all(|c| c.is_alphabetic())
-                        && raw.chars().all(|c| c.is_alphabetic())
-                    {
-                        if let Some(joined) = self.corrector.try_join(prev, &raw) {
-                            let full_orig = format!("{prev} {raw}");
-                            self.update_lang_from(&joined);
-                            self.prev_word = Some((joined.clone(), ch));
-                            return self.apply_fix(full_orig, joined, CorrectionKind::Join, "", ch);
-                        }
-                    }
-                }
-            }
-
-            // 1. Пробуем слово целиком (с учётом языка предыдущего слова для 1–2 буквенных раскладок)
-            if let Some(fix) = self.corrector.correct_with_context(
-                &raw,
-                &user_words,
-                self.config.autocorrect,
-                self.config.layout_switch,
-                self.config.min_word_len,
-                self.prev_lang,
-            ) {
-                self.update_lang_from(&fix.corrected);
-                self.prev_word = Some((fix.corrected.clone(), ch));
-                return self.apply_fix(fix.original, fix.corrected, fix.kind, "", ch);
-            }
-
-            // 2. Отделяем завершающий знак препинания ('.', ',', ':', ';')
-            if let Some(last_c) = raw.chars().last() {
-                if matches!(last_c, '.' | ',' | ':' | ';') && raw.chars().count() > 1 {
-                    let core = &raw[..raw.len() - last_c.len_utf8()];
-                    if let Some(fix) = self.corrector.correct_with_context(
-                        core,
-                        &user_words,
-                        self.config.autocorrect,
-                        self.config.layout_switch,
-                        self.config.min_word_len,
-                        self.prev_lang,
-                    ) {
-                        let tail = last_c.to_string();
-                        self.update_lang_from(&fix.corrected);
-                        self.prev_word = None;
-                        return self.apply_fix(fix.original, fix.corrected, fix.kind, &tail, ch);
-                    }
-                }
-            }
-
-            let clean_for_lang = raw.trim_end_matches(|c| matches!(c, '.' | ',' | ':' | ';'));
-            self.update_lang_from(clean_for_lang);
-            self.prev_word = if raw == clean_for_lang {
-                Some((raw, ch))
-            } else {
-                None
-            };
+        let ch = if ch == '\r' { '\n' } else { ch };
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            self.forget();
             return Action::None;
         }
-
-        if is_extra_layout_char(ch) && self.word_buf.iter().all(|c| c.is_ascii()) {
-            if self.word_buf.len() < 40 {
-                self.word_buf.push(ch);
+        let action = if ch.is_whitespace() {
+            self.finish_word(ch, mode, process)
+        } else {
+            self.push(ch);
+            self.check_secrets(ch)
+        };
+        match ch {
+            '\n' => {
+                self.forget();
+                self.from_start = true;
+                self.fixes.clear();
+                self.warned.clear();
             }
+            // Tab уводит в другое поле или подставляет подсказку.
+            '\t' => self.forget(),
+            _ => {}
+        }
+        action
+    }
+
+    fn push(&mut self, ch: char) {
+        if self.line.len() >= LINE_LIMIT {
+            let cut = LINE_LIMIT / 4;
+            self.line.drain(..cut);
+            self.from_start = false;
+            self.fixes.retain(|(at, _)| *at > cut);
+            for fix in &mut self.fixes {
+                fix.0 -= cut;
+            }
+        }
+        self.line.push(ch);
+    }
+
+    /// Человек вернул своё слово. После второго раза оно попадает в белый список.
+    fn count_refusal(&mut self, word: &str) {
+        if self.config.record_revert(word) {
+            self.stats.auto_whitelisted += 1;
+            self.refresh_words();
+        }
+        self.config_dirty = true;
+    }
+
+    fn check_secrets(&mut self, ch: char) -> Action {
+        // Ключи и номера карт состоят из латиницы, цифр и знаков.
+        if !self.config.secret_guard || !ch.is_ascii() {
             return Action::None;
         }
-
-        if ch.is_alphabetic()
-            || ch.is_ascii_digit()
-            || matches!(ch, '\'' | '-' | '_' | '/' | '@' | ':' | '.' | ',')
-        {
-            if self.word_buf.len() < 60 {
-                self.word_buf.push(ch);
-            } else {
-                self.word_buf.clear();
+        let text: String = self.line.iter().collect();
+        for label in detect_secrets(&text) {
+            if self.warned.insert(label) {
+                self.stats.secrets_warned += 1;
+                return Action::WarnSecret(label);
             }
-            return Action::None;
         }
-
-        self.word_buf.clear();
         Action::None
     }
 
-    fn update_lang_from(&mut self, word: &str) {
-        if word.is_empty() {
-            return;
+    /// Начало слова, которое кончается на позиции `end`.
+    fn word_start(&self, end: usize) -> usize {
+        self.line[..end].iter().rposition(|c| c.is_whitespace()).map_or(0, |i| i + 1)
+    }
+
+    /// Предыдущее слово, если до него ровно один обычный пробел: (начало, текст).
+    fn word_before(&self, start: usize) -> Option<(usize, String)> {
+        if start < 2 || self.line[start - 1] != ' ' || self.line[start - 2].is_whitespace() {
+            return None;
         }
-        match detect_script(word) {
-            Script::Ru => self.prev_lang = Some(Lang::Ru),
-            Script::En => self.prev_lang = Some(Lang::En),
-            _ => {}
+        let begin = self.word_start(start - 1);
+        Some((begin, self.line[begin..start - 1].iter().collect()))
+    }
+
+    fn finish_word(&mut self, trigger: char, mode: AppMode, process: Option<&str>) -> Action {
+        let end = self.line.len();
+        let start = self.word_start(end);
+        if start == end {
+            self.wrong_layout = false;
+            self.frozen = false;
+            self.push(trigger);
+            return Action::None;
+        }
+        let token: String = self.line[start..end].iter().collect();
+        let word = core_of(&token);
+        if let Some(i) = self.fixes.iter().position(|(at, w)| *at == start && *w == word) {
+            // Стёр исправление и набрал своё заново: значит, так и надо.
+            self.fixes.remove(i);
+            self.stats.reverts += 1;
+            self.count_refusal(&word);
+            self.wrong_layout = false;
+            self.frozen = true;
+            self.push(trigger);
+            return Action::None;
+        }
+        if start == 0 {
+            self.fixes.clear();
+        }
+        let fix = self.decide(&token, start, trigger, mode, process);
+        self.frozen = false;
+        match fix {
+            Some(fix) => self.apply(fix, trigger),
+            None => {
+                self.wrong_layout = false;
+                self.push(trigger);
+                Action::None
+            }
         }
     }
 
-    fn apply_fix(
-        &mut self,
-        original: String,
-        corrected: String,
-        kind: CorrectionKind,
-        tail: &str,
+    fn decide(
+        &self,
+        token: &str,
+        start: usize,
         trigger: char,
-    ) -> Action {
-        let reason = match kind {
-            CorrectionKind::Typo => {
-                self.stats.typos_fixed += 1;
-                self.config.record_typo(&original);
-                self.config_dirty = true;
-                "typo"
-            }
-            CorrectionKind::Layout => {
-                self.stats.layouts_fixed += 1;
-                "layout"
-            }
-            CorrectionKind::Split => {
-                self.stats.typos_fixed += 1;
-                self.config.record_typo(&original);
-                self.config_dirty = true;
-                "split"
-            }
-            CorrectionKind::Join => {
-                self.stats.typos_fixed += 1;
-                self.config.record_typo(&original);
-                self.config_dirty = true;
-                "join"
-            }
-        };
-        let backspaces = original.chars().count() + tail.chars().count();
-        let mut insert_text = corrected.clone();
-        insert_text.push_str(tail);
-        insert_text.push(trigger);
-
-        let full_orig = format!("{original}{tail}");
-        let full_corr = format!("{corrected}{tail}");
-        self.last_fix = Some(LastFix {
-            original: original.clone(),
-            corrected: full_corr.clone(),
-            trigger,
-        });
-        // Для отката сохраняем точный tail в original-последовательности
-        if !tail.is_empty() {
-            if let Some(lf) = self.last_fix.as_mut() {
-                lf.original = full_orig;
+        mode: AppMode,
+        process: Option<&str>,
+    ) -> Option<Correction> {
+        let latin = token.chars().any(is_en_letter);
+        let sends = trigger != ' ';
+        let mut layout_switch = self.config.layout_switch;
+        if start == 0 && sends && latin {
+            // Одинокое латинское слово и сразу Enter или Tab — так вводят логин и пароль.
+            // В браузере и терминале не трогаем совсем, в остальных программах разрешаем
+            // только раскладку: «ghbdtn», отправленный в мессенджере.
+            if mode == AppMode::ProseOnly || self.config.is_browser(process) {
+                return None;
             }
         }
+        // В терминале и редакторе Tab дополняет недописанное.
+        if trigger == '\t' && mode == AppMode::ProseOnly {
+            return None;
+        }
+        let before = self.word_before(start);
+        let prev = before.as_ref().map(|(_, w)| w.as_str());
+        let prev_lang = self.language_before(start);
+        layout_switch &= token.chars().any(|c| c.is_alphabetic());
+        let ctx = Ctx {
+            prev: prev.filter(|w| !self.frozen && w.chars().all(|c| is_ru_letter(c) || c == '-')),
+            prev_lang,
+            prev_tiny_latin: prev
+                .filter(|w| !self.frozen && w.len() <= 2 && w.chars().all(is_en_letter)),
+            wrong_layout: self.wrong_layout,
+            sentence_start: (start == 0) || prev.is_some_and(|w| w.ends_with(['.', '!', '?', ':', '…'])),
+            partial: start == 0 && !self.from_start,
+            no_undo: sends,
+            prose_only: mode == AppMode::ProseOnly,
+        };
+        let set = Settings {
+            user_words: &self.user_words,
+            reverts: Some(&self.config.revert_counts),
+            autocorrect: self.config.autocorrect && !(start == 0 && sends && latin),
+            layout_switch,
+            min_len: self.config.min_word_len,
+        };
+        let fix = self.corrector.analyze(token, &ctx, &set)?;
+        // Последняя проверка: стираем только то, что действительно стоит перед курсором.
+        let original: Vec<char> = fix.original.chars().collect();
+        if !self.line.ends_with(&original) || fix.original == fix.corrected {
+            return None;
+        }
+        if fix.switch_to == Some(Lang::Ru) && !self.wrong_layout && !self.frozen {
+            return Some(self.widen(fix, &set));
+        }
+        Some(fix)
+    }
+
+    /// Язык ближайшего слова слева, пропуская числа и знаки.
+    fn language_before(&self, start: usize) -> Option<Lang> {
+        let text: String = self.line[..start].iter().collect();
+        text.split_whitespace().rev().take(3).find_map(|w| match detect_script(w) {
+            Script::Ru => Some(Lang::Ru),
+            Script::En => Some(Lang::En),
+            _ => None,
+        })
+    }
+
+    /// Раскладка точно чужая — тогда и слова перед этим, скорее всего, были русскими:
+    /// «cfv ghjdthm» → «сам проверь», хотя одиночное «cfv» ничего не доказывает.
+    fn widen(&self, mut fix: Correction, set: &Settings) -> Correction {
+        let mut start = self.line.len() - fix.original.chars().count();
+        for _ in 0..5 {
+            let Some((begin, word)) = self.word_before(start) else { break };
+            let Some(alt) = self.was_russian(&word, set) else { break };
+            fix.original = format!("{word} {}", fix.original);
+            fix.corrected = format!("{alt} {}", fix.corrected);
+            start = begin;
+        }
+        fix
+    }
+
+    /// Во что превратится латинское слово, если сосед набран в чужой раскладке.
+    fn was_russian(&self, word: &str, set: &Settings) -> Option<String> {
+        let alt = switch_layout(word, Lang::Ru);
+        if RU_TINY.contains(&alt.to_lowercase().as_str()) && word.chars().all(is_en_letter) {
+            return Some(alt);
+        }
+        let ctx = Ctx { prev_lang: Some(Lang::Ru), wrong_layout: true, ..Ctx::default() };
+        let fix = self.corrector.analyze(word, &ctx, set)?;
+        (fix.switch_to == Some(Lang::Ru) && fix.original == word).then_some(fix.corrected)
+    }
+
+    fn apply(&mut self, fix: Correction, trigger: char) -> Action {
+        let reason = match fix.kind {
+            CorrectionKind::Typo => "typo",
+            CorrectionKind::Layout => "layout",
+            CorrectionKind::Split => "split",
+            CorrectionKind::Join => "join",
+        };
+        if fix.kind == CorrectionKind::Layout {
+            self.stats.layouts_fixed += 1;
+        } else {
+            self.stats.typos_fixed += 1;
+        }
+        let switch_to = fix.switch_to.filter(|_| self.config.switch_system_layout);
+        // Если раскладка окна не переключилась, следующее слово тоже придёт в чужой.
+        self.wrong_layout = fix.kind == CorrectionKind::Layout;
+        let before = format!("{}{trigger}", fix.original);
+        let after = format!("{}{trigger}", fix.corrected);
+        let (word, at) = changed_word(&fix);
+        let from = self.line.len() - fix.original.chars().count();
+        self.fixes.push((from + at, word.clone()));
+        self.since_fix = 0;
+        self.last_fix = Some(LastFix {
+            before,
+            after: after.clone(),
+            word,
+            back_to: switch_to.map(|l| if l == Lang::Ru { Lang::En } else { Lang::Ru }),
+        });
+        self.replace(&fix.original, &after, fix.corrected.clone(), reason, switch_to)
+    }
+
+    /// Меняет хвост строки и считает, сколько символов достаточно стереть: общее
+    /// начало остаётся на месте, поэтому текст меньше мигает.
+    fn replace(
+        &mut self,
+        on_screen: &str,
+        wanted: &str,
+        corrected: String,
+        reason: &'static str,
+        switch_to: Option<Lang>,
+    ) -> Action {
+        let old: Vec<char> = on_screen.chars().collect();
+        let new: Vec<char> = wanted.chars().collect();
+        let same = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        self.line.truncate(self.line.len().saturating_sub(old.len()));
+        self.line.extend(&new);
         Action::Replace {
-            backspaces,
-            insert_text,
-            original,
+            backspaces: old.len() - same,
+            insert_text: new[same..].iter().collect(),
+            original: on_screen.to_string(),
             corrected,
             reason,
+            switch_to,
         }
     }
 
     pub fn on_backspace(&mut self, process: Option<&str>) -> Action {
         if !self.config.enabled || self.is_excluded(process) {
-            self.reset_buffer();
+            self.forget();
             return Action::None;
         }
-        self.line_buf.pop();
-
         if let Some(fix) = self.last_fix.take() {
             self.stats.reverts += 1;
-            let clean_orig = fix.original.trim_end_matches(|c| matches!(c, '.' | ',' | ':' | ';'));
-            if self.config.record_revert(clean_orig) {
-                self.stats.auto_whitelisted += 1;
-            }
-            self.config_dirty = true;
-            let mut insert_text = fix.original.clone();
-            insert_text.push(fix.trigger);
-            return Action::Replace {
-                backspaces: fix.corrected.chars().count() + 1,
-                insert_text,
-                original: fix.corrected,
-                corrected: fix.original,
-                reason: "revert",
-            };
+            self.pending_revert = Some(fix.word);
+            self.wrong_layout = false;
+            self.frozen = true;
+            let shown = fix.before.trim_end().to_string();
+            return self.replace(&fix.after, &fix.before, shown, "revert", fix.back_to);
         }
-
-        self.word_buf.pop();
+        // Стирает дальше: это правка текста, а не отказ от исправления.
+        self.pending_revert = None;
+        match self.line.pop() {
+            Some(c) if c.is_whitespace() => {
+                self.wrong_layout = false;
+                self.frozen = false;
+            }
+            Some(_) => {}
+            // Стирает то, чего мы не видели: впереди незнакомый текст.
+            None => self.from_start = false,
+        }
         Action::None
-    }
-
-    pub fn on_navigation(&mut self) {
-        self.reset_buffer();
     }
 }

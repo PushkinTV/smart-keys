@@ -1,11 +1,26 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-config.json
 *.tmp
+
+# Личное: настройки, журнал сбоев, прежняя версия
+config.json
+config.broken.json
+smart_keys_crash.log
+backup_v1/
+
+# Стенд проверок на своём компьютере
+dev/
+
+# Словари: в репозитории только свои списки, остальное собирается (см. README)
 dictionaries/*.txt
 !dictionaries/ru_extra.txt
+!dictionaries/ru_wrong.txt
+!dictionaries/en_extra.txt
 dictionaries/*.fst
-dictionaries/*.tmp
+dictionaries/*.skd
+dictionaries/raw/
+
+# Сборка
 target/
 smart_keys.exe

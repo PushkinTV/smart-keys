@@ -4,8 +4,10 @@
 //! URL/пути/почты, смешанный RU+EN, эмодзи, откаты всех видов, контекстная
 //! раскладка 1–2 букв, секреты, склейки/разделения, конфиг и детерминированный fuzz.
 
-use smart_keys::config::{load_config, save_config, AppConfig};
-use smart_keys::corrector::{CorrectionKind, SmartCorrector, SymSpellIndex};
+use smart_keys::config::{load_config, save_config, AppConfig, AppMode};
+use smart_keys::corrector::{CorrectionKind, SmartCorrector};
+use smart_keys::lexicon::Lexicon;
+use smart_keys::model::Params;
 use smart_keys::engine::{Action, TypingEngine};
 use smart_keys::keyboard_geo::{
     detect_script, is_adjacent, preserve_case, switch_layout, Lang, Script,
@@ -42,8 +44,10 @@ impl VirtualApp {
                 Action::Replace {
                     backspaces,
                     insert_text,
+                    original,
                     ..
                 } => {
+                    assert!(self.text.ends_with(&original), "стёр бы чужой текст: {original:?} в {:?}", self.text);
                     for _ in 0..backspaces {
                         self.text.pop();
                     }
@@ -61,8 +65,10 @@ impl VirtualApp {
             Action::Replace {
                 backspaces,
                 insert_text,
+                original,
                 ..
             } => {
+                assert!(self.text.ends_with(&original), "стёр бы чужой текст: {original:?} в {:?}", self.text);
                 for _ in 0..backspaces {
                     self.text.pop();
                 }
@@ -76,7 +82,7 @@ impl VirtualApp {
 }
 
 fn main_corrector() -> SmartCorrector {
-    let mut ru = SymSpellIndex::new(Lang::Ru, 2);
+    let mut ru = Lexicon::new(Lang::Ru, Params::default());
     for &(w, f) in &[
         ("привет", 50_000),
         ("сегодня", 40_000),
@@ -119,10 +125,19 @@ fn main_corrector() -> SmartCorrector {
         ("мы", 50_000),
         ("текст", 25_000),
         ("пару", 20_000),
+        ("хотя бы", 9_000),
+        ("в целом", 9_000),
+        ("не знаю", 9_000),
+        ("диск", 9_000),
+        ("скорость", 9_000),
+        ("проекте", 9_000),
+        ("где", 40_000),
+        ("ты", 50_000),
+        ("это", 90_000),
     ] {
         ru.add_word(w, f);
     }
-    let mut en = SymSpellIndex::new(Lang::En, 2);
+    let mut en = Lexicon::new(Lang::En, Params::default());
     for &(w, f) in &[
         ("the", 900_000),
         ("hello", 80_000),
@@ -138,6 +153,8 @@ fn main_corrector() -> SmartCorrector {
         ("push", 20_000),
         ("code", 25_000),
         ("am", 10_000),
+        ("to", 700_000),
+        ("github", 9_000),
         ("users", 20_000),
         ("name", 30_000),
     ] {
@@ -279,11 +296,11 @@ fn square_brackets_valid_word_stays_intact() {
 }
 
 #[test]
-fn quotes_with_wrong_layout_are_not_mangled() {
+fn quoted_word_in_wrong_layout_keeps_its_quotes() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
     let mut app = VirtualApp::new("telegram.exe");
     app.type_str(&mut engine, "\"ghbdtn\" ");
-    assert_eq!(app.text, "\"ghbdtn\" ");
+    assert_eq!(app.text, "\"привет\" ");
 }
 
 #[test]
@@ -434,11 +451,11 @@ fn backspace_reverts_split_and_second_revert_whitelists() {
     assert_eq!(app.text, "хотябы хотя бы ");
     app.backspace(&mut engine);
     assert_eq!(app.text, "хотябы хотябы ");
-    assert_eq!(engine.stats.auto_whitelisted, 1);
-    assert!(engine.config.user_words_set().contains("хотябы"));
 
     // Третий раз слово уже не трогаем.
     app.type_str(&mut engine, "хотябы ");
+    assert_eq!(engine.stats.auto_whitelisted, 1);
+    assert!(engine.config.user_words_set().contains("хотябы"));
     assert_eq!(app.text, "хотябы хотябы хотябы ");
 }
 
@@ -513,15 +530,24 @@ fn backspace_reverts_title_case_layout_word() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn context_layout_switches_single_letter_after_russian() {
+fn tiny_words_are_converted_together_with_the_next_one() {
+    // Написал «github» и забыл переключиться: «d» само по себе ничего не доказывает,
+    // но следующее слово показывает, что раскладка чужая.
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
     let mut app = VirtualApp::new("telegram.exe");
-    app.type_str(&mut engine, "Привет как дела e меня ");
-    assert_eq!(app.text, "Привет как дела у меня ");
+    app.type_str(&mut engine, "github d ");
+    assert_eq!(app.text, "github d ");
+    app.type_str(&mut engine, "ghjtrnt ");
+    assert_eq!(app.text, "github в проекте ");
+
+    app.text.clear();
+    engine.on_window_change();
+    app.type_str(&mut engine, "ns ult ");
+    assert_eq!(app.text, "ты где ");
 }
 
 #[test]
-fn context_layout_switches_after_single_letter_ya() {
+fn tiny_latin_word_is_fixed_by_a_frequent_phrase() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
     let mut app = VirtualApp::new("telegram.exe");
     app.type_str(&mut engine, "я yt знаю ");
@@ -529,19 +555,29 @@ fn context_layout_switches_after_single_letter_ya() {
 }
 
 #[test]
-fn context_layout_switches_d_and_b_after_russian() {
+fn lone_latin_letter_inside_russian_text_is_a_name() {
+    // Версия 1.0 превращала «диск d» в «диск в».
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
     let mut app = VirtualApp::new("telegram.exe");
-    app.type_str(&mut engine, "иду d зал он b я ");
-    assert_eq!(app.text, "иду в зал он и я ");
+    app.type_str(&mut engine, "диск d текст c ");
+    assert_eq!(app.text, "диск d текст c ");
+}
+
+#[test]
+fn layout_switched_in_the_middle_of_a_word() {
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    // Первые буквы успели уйти латиницей; во втором слове «c» — латинская.
+    app.type_str(&mut engine, "gривет cкорость web-сайт ");
+    assert_eq!(app.text, "привет скорость web-сайт ");
 }
 
 #[test]
 fn context_layout_switches_to_english_after_english() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
     let mut app = VirtualApp::new("telegram.exe");
-    app.type_str(&mut engine, "hello ещ world i фь here ");
-    assert_eq!(app.text, "hello to world i am here ");
+    app.type_str(&mut engine, "hello ещ world тфьу here ");
+    assert_eq!(app.text, "hello to world name here ");
 }
 
 #[test]
@@ -691,62 +727,49 @@ fn luhn_length_boundaries() {
 // 7. Склейки и разделения слов
 // ---------------------------------------------------------------------------
 
-#[test]
-fn try_split_does_not_cut_valid_word() {
-    let mut ru = SymSpellIndex::new(Lang::Ru, 2);
-    for &(w, f) in &[
-        ("слово", 50_000),
-        ("сочетаний", 5_000),
-        ("словосочетаний", 10_000),
-    ] {
-        ru.add_word(w, f);
-    }
-    let corr = SmartCorrector::new(ru, SymSpellIndex::new(Lang::En, 2));
-    assert_eq!(corr.try_split("словосочетаний", Lang::Ru), None);
+/// Мини-словарь из пар «слово, частота».
+fn corrector_of(ru: &[(&str, u64)], en: &[(&str, u64)]) -> SmartCorrector {
+    let mut lex = (
+        Lexicon::new(Lang::Ru, Params::default()),
+        Lexicon::new(Lang::En, Params::default()),
+    );
+    ru.iter().for_each(|&(w, f)| lex.0.add_word(w, f));
+    en.iter().for_each(|&(w, f)| lex.1.add_word(w, f));
+    SmartCorrector::new(lex.0, lex.1)
 }
 
 #[test]
-fn try_split_boundary_lengths_and_empty() {
-    let corr = main_corrector();
-    assert_eq!(corr.try_split("", Lang::Ru), None);
-    assert_eq!(corr.try_split("а", Lang::Ru), None);
-    assert_eq!(corr.try_split("ab", Lang::En), None);
-    assert_eq!(corr.try_split("хотя", Lang::Ru), None); // < 5 символов
-    assert_eq!(corr.try_split("хотябы", Lang::Ru).as_deref(), Some("хотя бы"));
+fn valid_long_word_is_not_split() {
+    let corr = corrector_of(
+        &[("слово", 50_000), ("сочетаний", 5_000), ("словосочетаний", 10_000), ("слово сочетаний", 5)],
+        &[],
+    );
+    let mut engine = TypingEngine::new(corr, AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "словосочетаний ");
+    assert_eq!(app.text, "словосочетаний ");
 }
 
 #[test]
-fn try_join_does_not_join_two_valid_words() {
-    let mut ru = SymSpellIndex::new(Lang::Ru, 2);
-    for &(w, f) in &[
-        ("слово", 50_000),
-        ("сочетаний", 5_000),
-        ("словосочетаний", 10_000),
-    ] {
-        ru.add_word(w, f);
-    }
-    let mut en = SymSpellIndex::new(Lang::En, 2);
-    for &(w, f) in &[
-        ("hello", 50_000),
-        ("world", 50_000),
-        ("helloworld", 10_000),
-    ] {
-        en.add_word(w, f);
-    }
-    let corr = SmartCorrector::new(ru, en);
-    assert_eq!(corr.try_join("слово", "сочетаний"), None);
-    assert_eq!(corr.try_join("hello", "world"), None);
+fn two_frequent_words_are_not_glued() {
+    // «за то» и «зато» — оба верны: выбор человека сильнее нашей догадки.
+    let corr = corrector_of(
+        &[("за", 900_000), ("то", 900_000), ("зато", 40_000), ("по", 900_000), ("этому", 90_000), ("поэтому", 90_000)],
+        &[],
+    );
+    let mut engine = TypingEngine::new(corr, AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "за то по этому ");
+    assert_eq!(app.text, "за то по этому ");
 }
 
 #[test]
-fn try_join_boundaries_and_positive_join() {
-    let mut en = SymSpellIndex::new(Lang::En, 2);
-    en.add_word("hello", 50_000);
-    let corr = SmartCorrector::new(SymSpellIndex::new(Lang::Ru, 2), en);
-    assert_eq!(corr.try_join("", ""), None);
-    assert_eq!(corr.try_join("a", "hello"), None);
-    assert_eq!(corr.try_join("hello", "a"), None);
-    assert_eq!(corr.try_join("hel", "lo").as_deref(), Some("hello"));
+fn stray_space_inside_a_word_is_removed() {
+    let corr = corrector_of(&[("привет", 50_000), ("при", 40_000), ("как", 90_000)], &[]);
+    let mut engine = TypingEngine::new(corr, AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "при вет ");
+    assert_eq!(app.text, "привет ");
 }
 
 // ---------------------------------------------------------------------------
@@ -756,10 +779,12 @@ fn try_join_boundaries_and_positive_join() {
 #[test]
 fn excluded_processes_are_case_insensitive_and_none_is_not_excluded() {
     let engine = TypingEngine::new(main_corrector(), AppConfig::default());
-    assert!(engine.is_excluded(Some("CMD.EXE")));
-    assert!(engine.is_excluded(Some("Code.exe")));
+    assert!(engine.is_excluded(Some("KeePass.EXE")));
     assert!(engine.is_excluded(Some("League of Legends.exe")));
-    assert!(engine.is_excluded(Some("cmd.exe")));
+    assert!(engine.is_excluded(Some("acad.exe")));
+    // Терминалы и редакторы кода больше не выключены: там правится русский текст.
+    assert!(!engine.is_excluded(Some("Code.exe")));
+    assert!(!engine.is_excluded(Some("cmd.exe")));
     assert!(!engine.is_excluded(None));
     assert!(!engine.is_excluded(Some("notepad.exe")));
 }
@@ -767,7 +792,7 @@ fn excluded_processes_are_case_insensitive_and_none_is_not_excluded() {
 #[test]
 fn excluded_process_blocks_typing_and_none_process_allows_it() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
-    let mut app = VirtualApp::new("CMD.EXE");
+    let mut app = VirtualApp::new("KEEPASSXC.EXE");
     app.type_str(&mut engine, "првиет ");
     assert_eq!(app.text, "првиет ");
     assert_eq!(engine.stats.typos_fixed, 0);
@@ -804,6 +829,9 @@ fn config_auto_whitelist_after_zero_whitelists_immediately() {
     app.type_str(&mut engine, "првиет ");
     app.backspace(&mut engine);
     assert_eq!(app.text, "првиет ");
+    // Засчитываем, только когда человек пишет дальше.
+    assert_eq!(engine.stats.auto_whitelisted, 0);
+    app.type_str(&mut engine, "а");
     assert!(engine.config.user_words_set().contains("првиет"));
     assert_eq!(engine.stats.auto_whitelisted, 1);
 }
@@ -840,7 +868,7 @@ fn config_unknown_fields_and_partial_defaults() {
     assert!(cfg.secret_guard);
     assert_eq!(cfg.min_word_len, 3);
     assert_eq!(cfg.auto_whitelist_after, 2);
-    assert!(cfg.excluded_set().contains("cmd.exe"));
+    assert!(cfg.excluded_set().contains("keepass.exe"));
     cleanup(&dir);
 }
 
@@ -852,7 +880,7 @@ fn config_corrupt_json_and_invalid_utf8_fallback() {
     std::fs::write(&path, "{ not valid json !!!").unwrap();
     let cfg = load_config(&path);
     assert!(cfg.enabled);
-    assert!(cfg.excluded_set().contains("cmd.exe"));
+    assert!(cfg.excluded_set().contains("keepass.exe"));
 
     std::fs::write(&path, vec![0xFFu8, 0xFE, 0x00, 0x80, 0x81]).unwrap();
     let cfg2 = load_config(&path);
@@ -886,7 +914,7 @@ fn config_missing_file_creates_defaults() {
     let cfg = load_config(&path);
     assert!(path.exists());
     assert!(cfg.enabled);
-    assert!(cfg.excluded_set().contains("cmd.exe"));
+    assert!(cfg.excluded_set().contains("keepass.exe"));
     let loaded = load_config(&path);
     assert!(loaded.enabled);
     cleanup(&dir);
@@ -1014,9 +1042,292 @@ fn fuzz_corrector_and_secret_detector_unicode_no_panic() {
         }
         let _ = corr.correct(&s, &empty, true, true, 3);
         let _ = corr.correct_with_context(&s, &empty, true, true, 3, Some(Lang::Ru));
-        let _ = corr.try_split(&s, Lang::Ru);
-        let _ = corr.try_join(&s, "слово");
         let _ = detect_secret(&s);
         let _ = detect_secrets(&s);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 10. Версия 2: терминалы и редакторы, отказы, перенос настроек
+// ─────────────────────────────────────────────────────────────
+
+/// Стирает `n` символов, как человек: по одному.
+fn erase(app: &mut VirtualApp, engine: &mut TypingEngine, n: usize) {
+    for _ in 0..n {
+        app.backspace(engine);
+    }
+}
+
+#[test]
+fn code_editor_fixes_russian_and_leaves_code_alone() {
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("Code.exe");
+    app.type_str(&mut engine, "првиет, скинь файл config.json и сделай git psuh teh wrold ");
+    assert_eq!(app.text, "привет, скинь файл config.json и сделай git psuh teh wrold ");
+
+    app.text.clear();
+    engine.on_window_change();
+    app.type_str(&mut engine, "let yt = foo(`o`, '.pth'); if (x) { return b; } ");
+    assert_eq!(app.text, "let yt = foo(`o`, '.pth'); if (x) { return b; } ");
+}
+
+#[test]
+fn code_editor_still_converts_forgotten_layout() {
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("code.exe");
+    app.type_str(&mut engine, "ghbdtn, rfr ltkf ");
+    assert_eq!(app.text, "привет, как дела ");
+}
+
+#[test]
+fn lone_latin_word_with_enter_is_a_password_in_terminal_and_browser() {
+    for (process, expected) in [("cmd.exe", "ghbdtn\n"), ("chrome.exe", "ghbdtn\n"), ("telegram.exe", "привет\n")] {
+        let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+        let mut app = VirtualApp::new(process);
+        app.type_str(&mut engine, "ghbdtn\n");
+        assert_eq!(app.text, expected, "{process}");
+    }
+}
+
+#[test]
+fn tab_completion_in_terminal_is_not_touched() {
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("windowsterminal.exe");
+    app.type_str(&mut engine, "привет првиет\t");
+    assert_eq!(app.text, "привет првиет\t");
+}
+
+#[test]
+fn retyped_word_is_respected() {
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "скинь првиет как ");
+    assert_eq!(app.text, "скинь привет как ");
+    // Заметил через слово, стёр и набрал своё заново.
+    erase(&mut app, &mut engine, "привет как ".chars().count());
+    app.type_str(&mut engine, "првиет ");
+    assert_eq!(app.text, "скинь првиет ");
+    assert_eq!(engine.stats.reverts, 1);
+    assert_eq!(engine.config.revert_counts.get("првиет"), Some(&1));
+}
+
+#[test]
+fn erasing_a_fix_and_typing_another_word_is_not_a_refusal() {
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "скинь првиет как ");
+    erase(&mut app, &mut engine, "привет как ".chars().count());
+    app.type_str(&mut engine, "хорошо првиет ");
+    assert_eq!(app.text, "скинь хорошо привет ");
+    assert_eq!(engine.stats.reverts, 0);
+}
+
+#[test]
+fn word_retyped_after_a_click_is_respected() {
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "првиет как ");
+    // Щёлкнул по слову, стёр его и набрал заново.
+    engine.on_navigation();
+    app.text.clear();
+    app.type_str(&mut engine, "првиет ");
+    assert_eq!(app.text, "првиет ");
+
+    // В новом сообщении та же опечатка снова исправляется.
+    app.type_str(&mut engine, "\n");
+    app.text.clear();
+    engine.config.revert_counts.clear();
+    app.type_str(&mut engine, "скинь првиет ");
+    assert_eq!(app.text, "скинь привет ");
+}
+
+/// Учебный словарь, дополненный словами из проверяемых фраз.
+fn corrector_with(ru: &str, en: &str) -> SmartCorrector {
+    let mut corrector = main_corrector();
+    ru.split_whitespace().for_each(|w| corrector.ru.add_word(w, 30_000));
+    en.split_whitespace().for_each(|w| corrector.en.add_word(w, 30_000));
+    corrector
+}
+
+#[test]
+fn same_typo_after_a_click_is_just_another_typo() {
+    let words = corrector_with("хорошая погода идём гулять парк до вечера", "");
+    let mut engine = TypingEngine::new(words, AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    // Одна и та же опечатка в разных местах длинного текста — не отказ от исправления.
+    for _ in 0..4 {
+        app.text.clear();
+        app.type_str(&mut engine, "сеглдня хорошая погода, и мы идём гулять в парк до вечера ");
+        assert_eq!(app.text, "сегодня хорошая погода, и мы идём гулять в парк до вечера ");
+        engine.on_navigation();
+    }
+    assert_eq!(engine.stats.reverts, 0);
+    assert!(engine.config.revert_counts.is_empty());
+}
+
+#[test]
+fn short_words_before_a_wrong_layout_word_are_converted_too() {
+    for process in ["telegram.exe", "code.exe", "windowsterminal.exe"] {
+        for (typed, wanted) in [
+            ("cfv ghjdthm ", "сам проверь "),
+            ("tot hfp ghjdthm ", "еще раз проверь "),
+            ("yfv yflj ", "нам надо "),
+            // Команды и слова с настоящей латиницей остаются.
+            ("npm ghjdthm ", "npm проверь "),
+            ("git push ghjdthm ", "git push проверь "),
+        ] {
+            let words = corrector_with("сам проверь еще раз нам надо", "npm");
+            let mut engine = TypingEngine::new(words, AppConfig::default());
+            let mut app = VirtualApp::new(process);
+            app.type_str(&mut engine, typed);
+            assert_eq!(app.text, wanted, "{process}");
+        }
+    }
+}
+
+#[test]
+fn word_returned_by_hand_is_not_converted_with_its_neighbour() {
+    let mut engine = TypingEngine::new(corrector_with("что делаешь", ""), AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "xnj ");
+    assert_eq!(app.text, "что ");
+    app.backspace(&mut engine);
+    assert_eq!(app.text, "xnj ");
+    app.type_str(&mut engine, "ltkftim ");
+    assert_eq!(app.text, "xnj делаешь ");
+}
+
+#[test]
+fn web_code_is_not_a_wrong_layout() {
+    for process in ["code.exe", "telegram.exe"] {
+        for typed in [
+            "the <kbd key ", "press <img src ", "clone <git url ", "= ...options.headers, ", "use ...this.defaults, ",
+            "return this.defaults, ", "from process.platform; ", "<div class ", "see <table ",
+        ] {
+            let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+            let mut app = VirtualApp::new(process);
+            app.type_str(&mut engine, typed);
+            assert_eq!(app.text, typed, "{process}");
+        }
+    }
+}
+
+#[test]
+fn hyphens_and_british_spelling_are_kept() {
+    for typed in [
+        "the non-ASCII text ", "open a sub-folder now ", "we re-parse it ", "a pre-release build ",
+        "the optimisation works ", "my favourite colour ", "we travelled there ", "an organised catalogue ",
+    ] {
+        // «sub-folder» и «subfolder», «optimization» и «optimisation» — все верны.
+        let words = corrector_with(
+            "",
+            "ascii nonascii text open now we parse reparse it release prerelease build folder subfolder works my \
+             there an a optimization optimisation favorite favourite color colour traveled travelled organized \
+             organised catalog catalogue",
+        );
+        let mut engine = TypingEngine::new(words, AppConfig::default());
+        let mut app = VirtualApp::new("telegram.exe");
+        app.type_str(&mut engine, typed);
+        assert_eq!(app.text, typed);
+    }
+}
+
+#[test]
+fn refused_late_fix_counts_against_the_word_that_was_changed() {
+    let mut ru = Lexicon::new(Lang::Ru, Params::default());
+    for (w, f) in [("потому что", 400_000), ("потому", 500_000), ("что", 3_000_000), ("я", 1_000_000)] {
+        ru.add_word(w, f);
+    }
+    let mut engine = TypingEngine::new(SmartCorrector::new(ru, Lexicon::new(Lang::En, Params::default())), AppConfig::default());
+    engine.config.autocorrect = false;
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "потмоу ");
+    engine.config.autocorrect = true;
+    app.type_str(&mut engine, "что ");
+    assert_eq!(app.text, "потому что ");
+    app.backspace(&mut engine);
+    assert_eq!(app.text, "потмоу что ");
+    app.type_str(&mut engine, "я");
+    assert_eq!(engine.config.revert_counts.get("потмоу"), Some(&1));
+    assert!(!engine.config.revert_counts.contains_key("что"));
+}
+
+#[test]
+fn text_before_a_click_is_never_erased() {
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "при");
+    engine.on_navigation();
+    // Движок видел только «вет»: склеивать или стирать «при» он не вправе.
+    app.type_str(&mut engine, "вет ");
+    assert_eq!(app.text, "привет ");
+    // Backspace по невиданному тексту — просто Backspace.
+    engine.on_navigation();
+    erase(&mut app, &mut engine, 3);
+    assert_eq!(app.text, "прив");
+}
+
+#[test]
+fn old_config_is_migrated() {
+    let (dir, path) = temp_config("migrate");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"enabled": true, "min_word_len": 3, "user_words": ["рилс"],
+            "excluded_processes": ["Code.exe", "cmd.exe", "keepass.exe", "myapp.exe"],
+            "revert_counts": {"баный": 1}, "typo_stats": {"сеглдня -> сегодня": 4}}"#,
+    )
+    .unwrap();
+    let cfg = load_config(&path);
+    // Терминалы и редакторы переехали в «только русский текст», остальное на месте.
+    assert_eq!(cfg.mode_of(Some("code.exe")), AppMode::ProseOnly);
+    assert_eq!(cfg.mode_of(Some("CMD.EXE")), AppMode::ProseOnly);
+    assert_eq!(cfg.mode_of(Some("keepass.exe")), AppMode::Off);
+    assert_eq!(cfg.mode_of(Some("MyApp.exe")), AppMode::Off);
+    assert_eq!(cfg.mode_of(Some("telegram.exe")), AppMode::Full);
+    assert!(cfg.user_words_set().contains("рилс"));
+    assert_eq!(cfg.revert_counts.get("баный"), Some(&1));
+    // Список набранных опечаток с диска исчез.
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("typo_stats") && !saved.contains("сеглдня"), "{saved}");
+    // Второй раз переносить нечего: выбор человека не затирается.
+    let mut cfg = cfg;
+    cfg.set_mode("code.exe", AppMode::Off);
+    save_config(&cfg, &path).unwrap();
+    assert_eq!(load_config(&path).mode_of(Some("code.exe")), AppMode::Off);
+    cleanup(&dir);
+}
+
+#[test]
+fn broken_config_is_kept_aside() {
+    let (dir, path) = temp_config("broken");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&path, r#"{"user_words": ["такопи" "рилс"]}"#).unwrap();
+    assert!(load_config(&path).user_words.is_empty());
+    let copy = std::fs::read_to_string(path.with_extension("broken.json")).unwrap();
+    assert!(copy.contains("такопи"));
+    cleanup(&dir);
+}
+
+#[test]
+fn app_mode_can_be_changed_any_number_of_times() {
+    let mut cfg = AppConfig::default();
+    for mode in [AppMode::Off, AppMode::ProseOnly, AppMode::Full, AppMode::Off, AppMode::Full] {
+        cfg.set_mode("Telegram.exe", mode);
+        assert_eq!(cfg.mode_of(Some("telegram.exe")), mode);
+    }
+    assert!(!cfg.excluded_set().contains("telegram.exe"));
+}
+
+#[test]
+fn hidden_text_never_leaves_the_engine() {
+    // На диск идёт только то, что человек вернул сам.
+    let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
+    let mut app = VirtualApp::new("telegram.exe");
+    app.type_str(&mut engine, "првиет сеглдня ghbdtn ");
+    assert!(!engine.config_dirty);
+    let json = serde_json::to_string(&engine.config).unwrap();
+    for word in ["првиет", "сеглдня", "ghbdtn", "привет"] {
+        assert!(!json.contains(word), "{word}");
     }
 }

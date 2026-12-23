@@ -12,19 +12,47 @@ pub enum Script {
     Other,
 }
 
+/// Ряды клавиш и сдвиг каждого ряда вправо в ширинах клавиши (обычная раскладка ANSI:
+/// Tab занимает 1,5 клавиши, Caps Lock 1,75, левый Shift 2,25).
 const EN_ROWS: &[(&str, f32)] = &[
     ("`1234567890-=", 0.0),
-    ("qwertyuiop[]\\", 0.5),
-    ("asdfghjkl;'", 0.75),
-    ("zxcvbnm,./", 1.25),
+    ("qwertyuiop[]\\", 1.5),
+    ("asdfghjkl;'", 1.75),
+    ("zxcvbnm,./", 2.25),
 ];
 
 const RU_ROWS: &[(&str, f32)] = &[
     ("ё1234567890-=", 0.0),
-    ("йцукенгшщзхъ\\", 0.5),
-    ("фывапролджэ", 0.75),
-    ("ячсмитьбю.", 1.25),
+    ("йцукенгшщзхъ\\", 1.5),
+    ("фывапролджэ", 1.75),
+    ("ячсмитьбю.", 2.25),
 ];
+
+/// Клавиши левой руки при десятипальцевом наборе.
+const LEFT_EN: &str = "`12345qwertasdfgzxcvb";
+const LEFT_RU: &str = "ё12345йцукефывапячсми";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hand {
+    Left,
+    Right,
+    Unknown,
+}
+
+pub fn hand(ch: char, lang: Lang) -> Hand {
+    let low = ch.to_lowercase().next().unwrap_or(ch);
+    let left = match lang {
+        Lang::Ru => LEFT_RU,
+        Lang::En => LEFT_EN,
+    };
+    if left.contains(low) {
+        Hand::Left
+    } else if key_coords(low, lang).is_some() {
+        Hand::Right
+    } else {
+        Hand::Unknown
+    }
+}
 
 const EN_TO_RU_PAIRS: &[(char, char)] = &[
     ('`', 'ё'), ('~', 'Ё'),
@@ -79,6 +107,22 @@ pub fn switch_layout(text: &str, to_lang: Lang) -> String {
         out.push(mapped.unwrap_or(ch));
     }
     out
+}
+
+/// Знак препинания, набранный в чужой раскладке, → знак, который хотели:
+/// запятая в русской раскладке — это «?» в английской, точка — «/».
+pub fn switch_punct(ch: char, to_lang: Lang) -> char {
+    match (to_lang, ch) {
+        (Lang::Ru, '?') => ',',
+        (Lang::Ru, '/') => '.',
+        (Lang::Ru, '&') => '?',
+        (Lang::Ru, '^') => ':',
+        (Lang::Ru, '$') => ';',
+        (Lang::Ru, '@') => '"',
+        (Lang::En, ',') => '?',
+        (Lang::En, '?') => '&',
+        _ => ch,
+    }
 }
 
 pub fn is_ru_letter(ch: char) -> bool {

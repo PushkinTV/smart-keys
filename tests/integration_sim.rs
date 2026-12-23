@@ -1,5 +1,7 @@
 use smart_keys::config::{load_config, save_config, AppConfig};
-use smart_keys::corrector::{SmartCorrector, SymSpellIndex};
+use smart_keys::corrector::SmartCorrector;
+use smart_keys::lexicon::Lexicon;
+use smart_keys::model::Params;
 use smart_keys::engine::{Action, TypingEngine};
 use smart_keys::keyboard_geo::{is_adjacent, preserve_case, switch_layout, Lang};
 use smart_keys::secrets_guard::{detect_secret, luhn_check};
@@ -33,8 +35,10 @@ impl VirtualApp {
                 Action::Replace {
                     backspaces,
                     insert_text,
+                    original,
                     ..
                 } => {
+                    assert!(self.text.ends_with(&original), "стёр бы чужой текст: {original:?} в {:?}", self.text);
                     for _ in 0..backspaces {
                         self.text.pop();
                     }
@@ -52,8 +56,10 @@ impl VirtualApp {
             Action::Replace {
                 backspaces,
                 insert_text,
+                original,
                 ..
             } => {
+                assert!(self.text.ends_with(&original), "стёр бы чужой текст: {original:?} в {:?}", self.text);
                 for _ in 0..backspaces {
                     self.text.pop();
                 }
@@ -67,7 +73,7 @@ impl VirtualApp {
 }
 
 fn mini_corrector() -> SmartCorrector {
-    let mut ru = SymSpellIndex::new(Lang::Ru, 2);
+    let mut ru = Lexicon::new(Lang::Ru, Params::default());
     for &(w, f) in &[
         ("привет", 50000),
         ("сегодня", 40000),
@@ -87,7 +93,7 @@ fn mini_corrector() -> SmartCorrector {
     ] {
         ru.add_word(w, f);
     }
-    let mut en = SymSpellIndex::new(Lang::En, 2);
+    let mut en = Lexicon::new(Lang::En, Params::default());
     for &(w, f) in &[
         ("the", 900000),
         ("hello", 80000),
@@ -196,18 +202,18 @@ fn test_multi_app_realistic_typing_simulation() {
     assert_eq!(engine.stats.typos_fixed, 3);
     assert_eq!(engine.stats.layouts_fixed, 4);
 
-    // 2. Переключаемся в cmd.exe — НЕ должно ничего исправлять и предупреждать
+    // 2. В терминале и редакторе правится только русский текст, английский — нет.
     engine.on_window_change();
-    cmd.type_str(&mut engine, "првиет ghbdtn teh sk-ant-api03-1234567890abcdefghijklmno ");
-    assert_eq!(cmd.text, "првиет ghbdtn teh sk-ant-api03-1234567890abcdefghijklmno ");
-    assert!(cmd.warnings.is_empty());
-
-    // 3. Переключаемся в VS Code и KeePassXC — тоже в исключениях
+    cmd.type_str(&mut engine, "првиет ghbdtn teh ");
+    assert_eq!(cmd.text, "привет привет teh ");
     engine.on_window_change();
     vscode.type_str(&mut engine, "teh првиет ");
-    assert_eq!(vscode.text, "teh првиет ");
+    assert_eq!(vscode.text, "teh привет ");
+
+    // 3. Менеджер паролей выключен полностью: ни правок, ни предупреждений.
     engine.on_window_change();
-    keepass.type_str(&mut engine, "4532015112830366 ");
+    keepass.type_str(&mut engine, "првиет ghbdtn 4532015112830366 ");
+    assert_eq!(keepass.text, "првиет ghbdtn 4532015112830366 ");
     assert!(keepass.warnings.is_empty());
 
     // 4. Переключаемся в Obsidian: недописанное слово не переносится из другого окна
@@ -235,12 +241,12 @@ fn test_multi_app_realistic_typing_simulation() {
     assert_eq!(obsidian.text, "првиет привет ");
     obsidian.backspace(&mut engine);
     assert_eq!(obsidian.text, "првиет првиет ");
-    assert!(engine.config.user_words_set().contains("првиет"));
-    assert_eq!(engine.stats.auto_whitelisted, 1);
 
     // Третий раз — уже в белом списке, не трогает!
     obsidian.type_str(&mut engine, "првиет ");
     assert_eq!(obsidian.text, "првиет првиет првиет ");
+    assert!(engine.config.user_words_set().contains("првиет"));
+    assert_eq!(engine.stats.auto_whitelisted, 1);
 
     // 7. Предупреждение о секрете в Telegram (один раз на строку, без спама)
     engine.on_window_change();
@@ -272,12 +278,10 @@ fn test_config_persistence_and_corrupt_recovery() {
     assert!(cfg.enabled);
     assert!(!cfg.record_revert("Гиперпараметр"));
     assert!(cfg.record_revert("Гиперпараметр"));
-    cfg.record_typo("првиет");
     save_config(&cfg, &path).unwrap();
 
     let loaded = load_config(&path);
     assert!(loaded.user_words_set().contains("гиперпараметр"));
-    assert_eq!(loaded.typo_stats.get("првиет"), Some(&1));
 
     // Битый JSON -> безопасный откат к дефолту
     std::fs::write(&path, "{ not valid json !!!").unwrap();
@@ -302,7 +306,8 @@ fn test_config_persistence_and_corrupt_recovery() {
 #[test]
 fn test_real_dictionaries_benchmark_and_accuracy() {
     let dict_dir = Path::new("dictionaries");
-    if !dict_dir.join("ru.txt").exists() || !dict_dir.join("en.txt").exists() {
+    if !dict_dir.join("ru.skd").exists() || !dict_dir.join("en.skd").exists() {
+        eprintln!("словари не собраны, проверка пропущена");
         return;
     }
     let t0 = Instant::now();

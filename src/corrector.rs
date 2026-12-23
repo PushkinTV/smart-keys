@@ -1,36 +1,112 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+//! Решение: оставить набранное как есть или заменить — и на что.
+//!
+//! Все объяснения набранного соревнуются на одной шкале вероятностей:
+//!
+//! * человек набрал ровно то, что хотел (слово из словаря или незнакомое);
+//! * это опечатка в слове словаря;
+//! * это слово набрано в чужой раскладке (возможно, тоже с опечаткой);
+//! * внутрь слова попал случайный пробел.
+//!
+//! Замена делается, только если одно объяснение вероятнее всех остальных ВМЕСТЕ взятых
+//! в e^threshold раз. Испорченное верное слово раздражает сильнее, чем пропущенная
+//! опечатка, поэтому порог больше нуля, а когда замену нельзя отменить (Enter
+//! отправляет сообщение) или слева может быть обрывок слова — порог ещё выше.
+
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use fst::raw::{Fst, Node};
-use fst::MapBuilder;
-
 use crate::keyboard_geo::{
-    detect_script, is_adjacent, is_extra_layout_char, preserve_case, switch_layout, Lang, Script,
+    is_en_letter, is_ru_letter, preserve_case, switch_layout, switch_punct, Lang,
 };
+use crate::lexicon::Lexicon;
+use crate::model::{decode, either, encode, Params, EN_LETTERS, MAX_WORD, RU_LETTERS};
 
-const MAX_COST_SHORT: f32 = 0.85;  // длина 3–4
-const MAX_COST_MEDIUM: f32 = 1.45; // длина 5–6
-const MAX_COST_LONG: f32 = 1.85;   // длина 7+
+/// Приставки, которые по-английски пишут через дефис: «non-ASCII», «re-parse».
+const EN_PREFIXES: &[&str] = &[
+    "non", "sub", "re", "pre", "de", "un", "co", "anti", "auto", "multi", "counter", "inter",
+    "over", "under", "semi", "meta", "micro", "mini", "mid", "ex", "self", "cross", "hyper",
+    "super", "ultra", "pseudo", "post", "pro", "bi", "tri",
+];
 
+/// Короткая латиница, которую в русском тексте пишут нарочно.
 const EN_SHORT_KEEP: &[&str] = &[
-    "ok", "ai", "it", "id", "js", "ts", "py", "rs", "go", "no", "to", "in", "is", "on", "at",
-    "of", "or", "by", "as", "we", "he", "me", "my", "up", "do", "so", "if", "be", "an", "us",
-    "tv", "pc", "os", "ui", "ux", "db", "ip", "vk", "tg", "pr", "ci", "cd", "ml", "dl", "cv",
-    "am", "vs",
+    "ok", "ai", "it", "id", "js", "ts", "py", "rs", "go", "no", "to", "in", "is", "on", "at", "of",
+    "or", "by", "as", "we", "he", "me", "my", "up", "do", "so", "if", "be", "an", "us", "tv", "pc",
+    "os", "ui", "ux", "db", "ip", "vk", "tg", "pr", "ci", "cd", "ml", "dl", "cv", "am", "vs", "gb",
+    "mb", "kb", "hr", "qa", "pm", "cs", "ds", "fn", "ls", "rm", "mv", "cp", "ps", "sh", "gh", "ig", "ns", "ms", "px", "kg", "km",
+    "cm", "mm", "dj", "uv", "jq",
 ];
 
-const RU_SHORT_LAYOUT: &[&str] = &[
-    "у", "в", "и", "с", "о", "я", "к", "а",
-    "не", "на", "по", "за", "из", "от", "до", "то", "да", "но", "ты", "мы", "вы", "он", "её",
-    "их", "им", "бы", "ли", "же", "ну", "ни", "со", "ко", "во", "об", "уж", "эй", "ах", "ох",
+/// Русские слова в одну-две буквы, на которые есть смысл переключать раскладку.
+const RU_SHORT: &[&str] = &[
+    "у", "в", "и", "с", "о", "я", "к", "а", "не", "на", "по", "за", "из", "от", "до", "то", "да",
+    "но", "ты", "мы", "вы", "он", "ее", "их", "им", "бы", "ли", "же", "ну", "ни", "со", "ко", "во",
+    "об", "уж", "эй", "ах", "ох", "ей", "ок",
 ];
 
-const RU_SPLIT_PREFIXES: &[&str] = &[
-    "в", "к", "с", "у", "о", "не", "ни", "на", "по", "за", "из", "от", "до", "при", "про",
-    "без", "под", "над", "для", "как", "так", "что",
+/// Окончания, с которыми личное слово из белого списка тоже не трогаем: рилс → рилсы.
+const RU_ENDINGS: &[&str] = &[
+    "", "а", "я", "о", "е", "ы", "и", "у", "ю", "й", "ь", "ом", "ем", "ой", "ей", "ою", "ею", "ам",
+    "ям", "ах", "ях", "ов", "ев", "ами", "ями", "ик", "ики", "ок",
 ];
+
+/// Первые части сложных слов: «видеомониторинг», «четырёхъядерный». Только такие, что
+/// не спутать с предлогом, у которого пропустили пробел.
+const COMBINING: &[&str] = &[
+    "авиа", "авто", "агро", "аква", "анти", "аудио", "аэро", "бензо", "вело", "видео", "вибро",
+    "восьми", "высоко", "газо", "гидро", "гипер", "дву", "двух", "девяти", "десяти", "евро", "интер",
+    "инфо", "кардио", "квази", "кибер", "кино", "контр", "кофе", "космо", "крипто", "лесо", "макро", "мало",
+    "мега", "медиа", "мета", "метео", "микро", "мини", "много", "моно", "мото", "мульти", "нано",
+    "нарко", "нейро", "нефте", "низко", "ново", "обще", "одно", "паро", "пиро", "плазмо", "поли",
+    "полу", "психо", "пяти", "радио", "ретро", "само", "сверх", "свеже", "семи", "спец", "средне",
+    "стерео", "супер", "теле", "тепло", "термо", "техно", "трех", "турбо", "ультра", "фито", "фото",
+    "четырех", "шести", "экзо", "экстра", "электро", "энерго", "этно",
+];
+
+/// Приставки, с которыми свободно образуются новые глаголы: «задокументировать»,
+/// «переиспользовать», «воспрепятствовать».
+const VERB_PREFIXES: &[&str] = &[
+    "воз", "вос", "вы", "до", "за", "из", "ис", "на", "недо", "о", "об", "от", "пере", "по", "под",
+    "пред", "при", "про", "раз", "рас", "ре", "де", "с", "у",
+];
+/// По окончанию отличаем глагол или причастие от существительного, к которому прилип
+/// предлог: «поулице» — это «по улице».
+const VERB_ENDINGS: &[&str] = &[
+    "ть", "ет", "ют", "ут", "ит", "ят", "ат", "ем", "им", "ешь", "ишь", "ете", "ите", "ла", "ло", "ли",
+    "ал", "ил", "ую", "ай", "уй", "йте", "ован", "ована", "овано", "ованы", "нный", "нная", "нное",
+    "нные", "нного", "нной", "нному", "нным", "нном", "нную", "нных", "нными", "щий", "щая", "щее",
+    "щие", "щего", "щей", "щему", "щим", "щем", "щую", "щих", "щими", "мый", "мая", "мое", "мые", "мого",
+    "мому", "мым", "мом", "мую", "мых", "мыми", "вший", "вшая", "вшие", "вание", "вания", "ванию", "ванием",
+];
+/// Окончания прилагательных: с ними «не» пишется слитно («неэкспортируемыми»), а с
+/// глаголами — нет («незнаю» — ошибка).
+const ADJ_ENDINGS: &[&str] = &[
+    "ый", "ий", "ая", "яя", "ое", "ее", "ые", "ие", "ого", "его", "ому", "ему", "ыми", "ими", "ых", "их",
+    "ую", "юю",
+];
+
+/// Знаки, которые могут стоять вплотную перед словом и сразу после него.
+const OPENING: &str = "([{«„“\"'*~—–-";
+const CLOSING: &str = ".,:;!?)]}»”“\"'*~…—–-";
+
+/// Цена знака вплотную к слову: запятая после слова — обычное дело, точка с запятой
+/// перед ним — почти наверняка буква «ж» в чужой раскладке.
+fn edge_cost(chars: &[char], leading: bool) -> f32 {
+    chars
+        .iter()
+        .map(|c| match (leading, c) {
+            (true, '(' | '"' | '«' | '„' | '“') => 3.0,
+            (true, '[' | '{' | '\'' | '*' | '~' | '-' | '—' | '–') => 4.0,
+            (true, _) => 7.0,
+            (false, ',' | '.') => 1.8,
+            (false, '!' | '?' | ')' | ':' | '»' | '…') => 3.0,
+            (false, _) => 4.2,
+        })
+        .sum()
+}
+
+/// Частота личного слова в пересчёте на весь корпус: примерно как у «клавиатура».
+const USER_WORD_PER_MILLION: f64 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorrectionKind {
@@ -40,546 +116,781 @@ pub enum CorrectionKind {
     Join,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Что известно вокруг слова.
+#[derive(Debug, Clone, Default)]
+pub struct Ctx<'a> {
+    /// Предыдущее слово, если между ним и этим ровно один пробел.
+    pub prev: Option<&'a str>,
+    pub prev_lang: Option<Lang>,
+    /// Предыдущее слово, если это одна-две латинские буквы: «я yt знаю».
+    pub prev_tiny_latin: Option<&'a str>,
+    /// Предыдущее слово только что пришлось переводить из чужой раскладки.
+    pub wrong_layout: bool,
+    /// Слово открывает фразу: заглавная буква ничего не значит.
+    pub sentence_start: bool,
+    /// Курсор ставили мышью или стрелками: слева может быть начало этого же слова.
+    pub partial: bool,
+    /// Исправление нельзя будет отменить (Enter отправляет сообщение).
+    pub no_undo: bool,
+    /// Редактор кода или терминал: латиницу не исправлять, только русский текст.
+    pub prose_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Correction {
+    /// Хвост текста на экране, который надо заменить.
     pub original: String,
     pub corrected: String,
     pub kind: CorrectionKind,
+    /// Язык, на который пора переключить раскладку.
+    pub switch_to: Option<Lang>,
+    /// Во сколько раз (e^odds) исправление вероятнее всего остального.
+    pub odds: f32,
 }
 
-#[inline]
-fn sub_cost_fn(ca: char, cb: char, lang: Lang) -> f32 {
-    if ca == cb {
-        0.0
-    } else if lang == Lang::Ru && ((ca == 'е' && cb == 'ё') || (ca == 'ё' && cb == 'е')) {
-        0.1
-    } else if is_adjacent(ca, cb, lang) {
-        0.65
-    } else {
-        1.5
-    }
+/// Одно объяснение набранного и его цена.
+#[derive(Debug, Clone)]
+pub struct Hypothesis {
+    pub cost: f32,
+    /// `None` — оставить как есть.
+    pub fix: Option<Correction>,
 }
 
-pub fn weighted_damerau(a_str: &str, b_str: &str, lang: Lang) -> f32 {
-    if a_str == b_str {
-        return 0.0;
-    }
-    let a: Vec<char> = a_str.chars().collect();
-    let b: Vec<char> = b_str.chars().collect();
-    let la = a.len();
-    let lb = b.len();
-    if la.abs_diff(lb) > 2 {
-        return 99.0;
-    }
-    let mut dp = vec![vec![0.0f32; lb + 1]; la + 1];
-    for (i, row) in dp.iter_mut().enumerate().skip(1) {
-        row[0] = i as f32;
-    }
-    for j in 1..=lb {
-        dp[0][j] = j as f32;
-    }
-    for i in 1..=la {
-        let ca = a[i - 1];
-        for j in 1..=lb {
-            let cb = b[j - 1];
-            let sub_cost = sub_cost_fn(ca, cb, lang);
-            let del_cost = if i > 1 && a[i - 1] == a[i - 2] { 0.7 } else { 1.0 };
-            let ins_cost = if j > 1 && b[j - 1] == b[j - 2] { 0.7 } else { 0.95 };
-
-            let mut best = (dp[i - 1][j] + del_cost)
-                .min(dp[i][j - 1] + ins_cost)
-                .min(dp[i - 1][j - 1] + sub_cost);
-            if i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb {
-                best = best.min(dp[i - 2][j - 2] + 0.55);
-            }
-            dp[i][j] = best;
-        }
-    }
-    dp[la][lb]
+pub struct Settings<'a> {
+    pub user_words: &'a HashSet<String>,
+    pub reverts: Option<&'a HashMap<String, u32>>,
+    pub autocorrect: bool,
+    pub layout_switch: bool,
+    pub min_len: usize,
 }
 
-/// Ультракомпактный индекс словаря на базе FST (минимальный конечный трансдьюсер).
-/// В памяти держит только плоский байтовый буфер FST (~0.5–1 МБ на 120k слов вместо ~100 МБ HashMap).
-pub struct SymSpellIndex {
-    pub lang: Lang,
-    pub max_dist: usize,
-    /// Для совместимости с тестами, добавляющими слова по одному через `add_word`.
-    pub words: HashMap<String, u64>,
-    fst: Option<Fst<Vec<u8>>>,
-    word_count: usize,
+pub struct SmartCorrector {
+    pub ru: Lexicon,
+    pub en: Lexicon,
+    pub params: Params,
+    habits: HashMap<&'static str, String>,
 }
 
-impl SymSpellIndex {
-    pub fn new(lang: Lang, max_dist: usize) -> Self {
-        Self {
-            lang,
-            max_dist,
-            words: HashMap::new(),
-            fst: None,
-            word_count: 0,
-        }
-    }
+/// Привычные ошибки, у которых ответ один и известен заранее: «вообщем» → «в общем».
+fn habits() -> HashMap<&'static str, String> {
+    include_str!("../dictionaries/ru_wrong.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .filter_map(|item| item.split_once('='))
+        .map(|(wrong, right)| (wrong, right.replace('_', " ")))
+        .collect()
+}
 
-    pub fn add_word(&mut self, word: &str, freq: u64) {
-        let w = word.trim().to_lowercase();
-        if w.chars().count() < 2 {
-            return;
-        }
-        if let Some(&prev) = self.words.get(&w) {
-            if freq <= prev {
-                return;
-            }
-        }
-        self.words.insert(w, freq.max(1));
-        self.word_count = self.words.len();
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Lower,
+    Title,
+    Upper,
+    Mixed,
+}
 
-    pub fn len(&self) -> usize {
-        self.word_count
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.word_count == 0
-    }
-
-    pub fn load_file(&mut self, path: &Path, limit: usize) -> usize {
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(_) => return 0,
-        };
-        let reader = BufReader::new(file);
-        let mut loaded = 0usize;
-        for line in reader.lines().map_while(Result::ok) {
-            let mut it = line.split_whitespace();
-            let Some(word) = it.next() else { continue };
-            let freq = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
-            self.add_word(word, freq);
-            loaded += 1;
-            if loaded >= limit {
-                break;
-            }
-        }
-        loaded
-    }
-
-    /// Загружает словарь из запечённого `.fst` кэша (если он свежее исходных `.txt`),
-    /// иначе собирает FST из `.txt`, сохраняет кэш и освобождает временную память.
-    pub fn load_cached_fst(
-        lang: Lang,
-        sources: &[(&Path, usize)],
-        cache_path: &Path,
-    ) -> Self {
-        let cache_fresh = fs::metadata(cache_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .map_or(false, |cm| {
-                sources.iter().all(|(p, _)| {
-                    if !p.exists() {
-                        return true;
-                    }
-                    fs::metadata(p)
-                        .and_then(|m| m.modified())
-                        .map_or(false, |sm| cm >= sm)
-                })
-            });
-
-        if cache_fresh {
-            if let Ok(bytes) = fs::read(cache_path) {
-                if let Ok(fst) = Fst::new(bytes) {
-                    let count = fst.len();
-                    return Self {
-                        lang,
-                        max_dist: 2,
-                        words: HashMap::new(),
-                        fst: Some(fst),
-                        word_count: count,
-                    };
-                }
-            }
-        }
-
-        // Собираем BTreeMap (отсортировано по UTF-8 байтам — требование FST)
-        let mut map: BTreeMap<String, u64> = BTreeMap::new();
-        for &(path, limit) in sources {
-            let Ok(file) = File::open(path) else { continue };
-            let reader = BufReader::new(file);
-            let mut loaded = 0usize;
-            for line in reader.lines().map_while(Result::ok) {
-                let mut it = line.split_whitespace();
-                let Some(raw_w) = it.next() else { continue };
-                let w = raw_w.trim().to_lowercase();
-                if w.chars().count() < 2 {
-                    continue;
-                }
-                let freq = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1).max(1);
-                map.entry(w)
-                    .and_modify(|e| {
-                        if freq > *e {
-                            *e = freq;
-                        }
-                    })
-                    .or_insert(freq);
-                loaded += 1;
-                if loaded >= limit {
-                    break;
-                }
-            }
-        }
-
-        let count = map.len();
-        let mut build = MapBuilder::memory();
-        for (k, v) in &map {
-            let _ = build.insert(k.as_bytes(), *v);
-        }
-        drop(map); // сразу освобождаем временный BTreeMap
-
-        let bytes = build.into_inner().unwrap_or_default();
-        if count > 0 {
-            if let Some(parent) = cache_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp = cache_path.with_extension("fst.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                let _ = fs::remove_file(cache_path);
-                let _ = fs::rename(&tmp, cache_path);
-            }
-        }
-        let fst = if count > 0 { Fst::new(bytes).ok() } else { None };
-        Self {
-            lang,
-            max_dist: 2,
-            words: HashMap::new(),
-            fst,
-            word_count: count,
-        }
-    }
-
-    #[inline]
-    pub fn get_freq(&self, word: &str) -> u64 {
-        let low = word.to_lowercase();
-        if let Some(&f) = self.words.get(&low) {
-            return f;
-        }
-        if let Some(ref fst) = self.fst {
-            if let Some(out) = fst.get(low.as_bytes()) {
-                return out.value();
-            }
-        }
-        0
-    }
-
-    #[inline]
-    pub fn contains(&self, word: &str) -> bool {
-        self.get_freq(word) > 0
-    }
-
-    pub fn best_match(&self, word: &str) -> Option<(String, f32, u64)> {
-        let w = word.to_lowercase();
-        let exact_f = self.get_freq(&w);
-        if exact_f > 0 {
-            return Some((w, 0.0, exact_f));
-        }
-        let target: Vec<char> = w.chars().collect();
-        let tlen = target.len();
-        if tlen < 3 {
-            return None;
-        }
-        let max_cost = if tlen <= 4 {
-            MAX_COST_SHORT
-        } else if tlen <= 6 {
-            MAX_COST_MEDIUM
+fn case_of(word: &str) -> Case {
+    let mut letters = word.chars().filter(|c| c.is_alphabetic());
+    let Some(first) = letters.next() else { return Case::Lower };
+    let (mut up, mut low) = (0, 0);
+    for c in letters {
+        if c.is_uppercase() {
+            up += 1;
         } else {
-            MAX_COST_LONG
+            low += 1;
+        }
+    }
+    match (first.is_uppercase(), up, low) {
+        (true, 0, _) => Case::Title,
+        (true, _, 0) => Case::Upper,
+        (false, 0, _) => Case::Lower,
+        _ => Case::Mixed,
+    }
+}
+
+/// Возвращает «ё» туда, где человек её набрал: словарь букву ё от е не отличает.
+fn restore_yo(typed: &str, fixed: &str) -> String {
+    let t: Vec<char> = typed.to_lowercase().chars().collect();
+    let mut f: Vec<char> = fixed.chars().collect();
+    let same = |a: char, b: char| a == b || (a == 'ё' && b == 'е');
+    let mut i = 0;
+    while i < t.len().min(f.len()) && same(t[i], f[i]) {
+        f[i] = t[i];
+        i += 1;
+    }
+    let mut k = 1;
+    while k + i <= t.len().min(f.len()) && same(t[t.len() - k], f[f.len() - k]) {
+        let at = f.len() - k;
+        f[at] = t[t.len() - k];
+        k += 1;
+    }
+    f.into_iter().collect()
+}
+
+/// «ооочень», «даааа» — тянут нарочно, это не опечатка.
+fn stretched(w: &[u8]) -> bool {
+    w.windows(3).any(|t| t[0] == t[1] && t[1] == t[2])
+}
+
+/// Само слово без знаков вокруг, строчными: под этим именем оно попадает в белый список.
+pub fn core_of(token: &str) -> String {
+    let ru = token.chars().any(is_ru_letter);
+    let letter = |c: char| if ru { is_ru_letter(c) } else { is_en_letter(c) };
+    token.trim_matches(|c| !letter(c)).to_lowercase()
+}
+
+fn normal(word: &str) -> String {
+    word.to_lowercase().replace('ё', "е")
+}
+
+/// Слово из белого списка — само или с русским окончанием.
+pub fn is_user_word(word: &str, user_words: &HashSet<String>) -> bool {
+    if user_words.is_empty() {
+        return false;
+    }
+    let w = normal(word);
+    if user_words.contains(&w) || user_words.contains(&word.to_lowercase()) {
+        return true;
+    }
+    user_words.iter().any(|u| {
+        let u = normal(u);
+        if u.chars().count() < 4 || !u.chars().all(is_ru_letter) {
+            return false;
+        }
+        let stem = u.trim_end_matches(|c| "аяоеыиуюьй".contains(c));
+        stem.chars().count() >= 3
+            && w.strip_prefix(stem).map_or(false, |rest| RU_ENDINGS.contains(&rest))
+    })
+}
+
+impl SmartCorrector {
+    pub fn new(ru: Lexicon, en: Lexicon) -> Self {
+        let params = ru.channel.p;
+        Self { ru, en, params, habits: habits() }
+    }
+
+    /// Загружает готовые словари `ru.skd` и `en.skd`. Если их нет, программа работает
+    /// вхолостую и ничего не исправляет — это лучше, чем исправлять наугад.
+    pub fn load_default(dict_dir: &Path) -> Self {
+        Self::load_with(dict_dir, Params::default())
+    }
+
+    pub fn load_with(dict_dir: &Path, params: Params) -> Self {
+        let get = |lang, name: &str| {
+            Lexicon::load(lang, &dict_dir.join(name), params)
+                .unwrap_or_else(|_| Lexicon::new(lang, params))
         };
+        Self { ru: get(Lang::Ru, "ru.skd"), en: get(Lang::En, "en.skd"), params, habits: habits() }
+    }
 
-        let mut best: Option<(String, f32, u64)> = None;
-        let mut best_score = f32::MAX;
+    pub fn is_ready(&self) -> bool {
+        !self.ru.is_empty()
+    }
 
-        // 1. Поиск в FST методом ветвей и границ (100% точный взвешенный Дамерау–Левенштейн)
-        if let Some(ref fst) = self.fst {
-            // Храним строки DP по столбцам: target = a (введённое слово), candidate = b (путь в FST).
-            // row[i] = weighted_damerau(target[..i], candidate[..depth])
-            let mut init_row = vec![0.0f32; tlen + 1];
-            for i in 1..=tlen {
-                let del_c = if i > 1 && target[i - 1] == target[i - 2] { 0.7 } else { 1.0 };
-                init_row[i] = init_row[i - 1] + del_c;
+    /// Личные слова становятся не только неприкосновенными, но и возможными ответами:
+    /// «такпои» → «такопи».
+    pub fn learn_user_words<'a>(&mut self, words: impl Iterator<Item = &'a String>) {
+        for w in words {
+            let lex = if w.chars().any(is_ru_letter) { &mut self.ru } else { &mut self.en };
+            let freq = (f64::from(lex.ln_total()).exp() / 1e6 * USER_WORD_PER_MILLION).max(1.0);
+            lex.add_word(w, freq as u64);
+        }
+    }
+
+    fn lex(&self, lang: Lang) -> &Lexicon {
+        match lang {
+            Lang::Ru => &self.ru,
+            Lang::En => &self.en,
+        }
+    }
+
+    fn lang_cost(&self, lang: Lang, prev: Option<Lang>) -> f32 {
+        let p = &self.params;
+        match (prev, lang) {
+            (Some(a), b) if a == b => p.lang_same,
+            (Some(Lang::Ru), Lang::En) => p.lang_switch,
+            (Some(Lang::En), Lang::Ru) => p.lang_switch * 0.35,
+            (_, Lang::Ru) => p.lang_same,
+            (_, Lang::En) => p.lang_switch * 0.8,
+        }
+    }
+
+    /// Цена того, что слово набрано в раскладке `typed`, хотя нужна была другая.
+    fn layout_cost(&self, typed: Lang, ctx: &Ctx) -> f32 {
+        let p = &self.params;
+        match ctx.prev_lang {
+            None => p.layout,
+            // Прошлое слово переведено: оно тоже было набрано в `typed`.
+            Some(shown) if ctx.wrong_layout && shown != typed => p.layout_again,
+            Some(shown) if shown == typed => p.layout_forgot,
+            Some(_) => p.layout_slip,
+        }
+    }
+
+    /// Цена того, что человек набрал ровно то, что хотел.
+    fn keep_cost(&self, w: &[u8], lang: Lang, case: Case, ctx: &Ctx) -> f32 {
+        let p = &self.params;
+        let lex = self.lex(lang);
+        let known = lex.lookup(w).unwrap_or(f32::INFINITY);
+        let name = if case == Case::Title && !ctx.sentence_start { p.name_bonus } else { 0.0 };
+        let unknown = match lang {
+            Lang::Ru => {
+                // Незнакомое слово: похоже на русское или набор букв вроде «мгту».
+                let random = 2.3 + w.len() as f32 * 3.5;
+                let fresh = p.oov_ru + either(lex.lm().cost(w), random);
+                if known.is_finite() { fresh } else { either(fresh, self.derived_cost(w)) }
             }
-            let mut ctx = FstSearchCtx {
-                fst,
-                target: &target,
-                lang: self.lang,
-                max_cost,
-                max_depth: tlen + 2,
-                best: None,
-                best_score: f32::MAX,
-                cur_word: String::with_capacity(32),
-            };
-            let root = fst.root();
-            ctx.dfs(root, 0, None, None, &init_row);
-            if ctx.best_score < best_score {
-                best_score = ctx.best_score;
-                best = ctx.best;
+            Lang::En => {
+                let rate = if ctx.prose_only {
+                    0.3
+                } else if ctx.prev_lang == Some(Lang::En) {
+                    p.oov_en_in_text
+                } else {
+                    p.oov_en
+                };
+                // Названия и имена переменных: «gpt», «cfg», «btn».
+                let random = 1.2 + w.len() as f32 * 3.26;
+                let fresh = rate + either(lex.lm().cost(w) + 0.4, random);
+                if known.is_finite() {
+                    fresh
+                } else {
+                    // «serializers»: множественное число известного слова.
+                    let single = decode(w, lang).strip_suffix('s').and_then(|s| lex.lookup(&encode(s, lang)?));
+                    let plural = single.map_or(f32::INFINITY, |c| c + 3.0);
+                    either(fresh, plural.min(self.compound_cost(w, EN_LETTERS, lex)))
+                }
+            }
+        };
+        either(known, unknown - name)
+    }
+
+    /// Слово через дефис, все части которого известны: «спорт-клуб», «sub-folder».
+    fn compound_cost(&self, w: &[u8], hyphen: u8, lex: &Lexicon) -> f32 {
+        if !w.contains(&hyphen) {
+            return f32::INFINITY;
+        }
+        let cost = |part: &[u8]| {
+            let known = lex.lookup(part).filter(|_| !part.is_empty());
+            if hyphen != EN_LETTERS {
+                return known;
+            }
+            let text = decode(part, Lang::En);
+            let short = EN_PREFIXES.contains(&text.as_str()) || EN_SHORT_KEEP.contains(&text.as_str());
+            if short { Some(known.unwrap_or(5.0).min(5.0)) } else { known }
+        };
+        let parts: Option<f32> = w.split(|&c| c == hyphen).map(cost).sum();
+        parts.map_or(f32::INFINITY, |c| c + 3.0)
+    }
+
+    /// Латиница, внутри которой знаки: «node.js», «options.headers», «k.,k.». Известные
+    /// слова считаем словами, остальное — случайными буквами.
+    fn chained_cost(&self, core: &[char]) -> f32 {
+        const SIGN: f32 = 3.4;
+        let part_cost = |part: &[char]| {
+            let random = part.len() as f32 * SIGN;
+            let word: String = part.iter().collect();
+            let known = encode(&word, Lang::En).filter(|w| w.len() >= 3).and_then(|w| self.en.lookup(&w));
+            known.map_or(random, |c| c.min(random))
+        };
+        let signs = core.iter().filter(|c| !is_en_letter(**c)).count();
+        3.0 + signs as f32 * SIGN + core.split(|c| !is_en_letter(*c)).map(part_cost).sum::<f32>()
+    }
+
+    /// Слова нет в словаре, но оно честно собрано из известных: «видеомониторинга»,
+    /// «спорт-клуб», «опубликуется».
+    fn derived_cost(&self, w: &[u8]) -> f32 {
+        let known = |part: &[u8]| self.ru.lookup(part).filter(|_| !part.is_empty());
+        let mut best = f32::INFINITY;
+        if w.contains(&RU_LETTERS) {
+            return self.compound_cost(w, RU_LETTERS, &self.ru);
+        }
+        let text = decode(w, Lang::Ru);
+        for head in COMBINING {
+            let Some(rest) = text.strip_prefix(head) else { continue };
+            let rest = rest.strip_prefix('ъ').unwrap_or(rest);
+            if rest.chars().count() >= 4 {
+                if let Some(c) = encode(rest, Lang::Ru).as_deref().and_then(known) {
+                    best = best.min(c + 5.0);
+                }
             }
         }
-
-        // 2. Поиск в in-memory words (для тестов)
-        for (cand, &freq) in &self.words {
-            if cand.chars().count().abs_diff(tlen) > 2 {
-                continue;
+        let word = |s: &str| encode(s, Lang::Ru).as_deref().and_then(known);
+        let ends = |s: &str, list: &[&str]| list.iter().any(|e| s.ends_with(e));
+        let mut consider = |cost: Option<f32>, extra: f32| best = best.min(cost.map_or(best, |c| c + extra));
+        // Возвратная частица: «опубликуется».
+        let mut verb = text.as_str();
+        for (tail, after_vowel) in [("ся", false), ("сь", true)] {
+            let Some(rest) = text.strip_suffix(tail) else { continue };
+            let vowel = rest.chars().last().is_some_and(|c| "аеиоуыэюя".contains(c));
+            if vowel == after_vowel && rest.chars().count() >= 5 {
+                consider(word(rest), 5.0);
+                verb = rest;
             }
-            let cost = weighted_damerau(&w, cand, self.lang);
-            if cost > max_cost {
-                continue;
+        }
+        if ends(verb, VERB_ENDINGS) {
+            for prefix in VERB_PREFIXES {
+                let Some(rest) = verb.strip_prefix(prefix) else { continue };
+                if rest.chars().count() >= 7 {
+                    consider(word(rest), 5.0);
+                }
             }
-            let score = cost - 0.035 * ((freq + 1) as f64).log10() as f32;
-            if score < best_score {
-                best_score = score;
-                best = Some((cand.clone(), cost, freq));
+        }
+        if let Some(rest) = text.strip_prefix("не").filter(|r| r.chars().count() >= 7 && ends(r, ADJ_ENDINGS)) {
+            consider(word(rest), 3.5);
+        }
+        // «приоритетнее», «скрытость»: от известного прилагательного.
+        for tail in ["ее", "ость", "ости", "остью"] {
+            let Some(stem) = text.strip_suffix(tail).filter(|s| s.chars().count() >= 4) else { continue };
+            for adj in ["ый", "ий", "ой"] {
+                consider(word(&format!("{stem}{adj}")), 5.0);
             }
         }
         best
     }
-}
 
-struct FstSearchCtx<'a> {
-    fst: &'a Fst<Vec<u8>>,
-    target: &'a [char],
-    lang: Lang,
-    max_cost: f32,
-    max_depth: usize,
-    best: Option<(String, f32, u64)>,
-    best_score: f32,
-    cur_word: String,
-}
-
-impl<'a> FstSearchCtx<'a> {
-    /// Перебирает все UTF-8 символы, исходящие из узла FST (1–4 байта), и вызывает `dfs`.
-    fn for_each_char(&mut self, node: Node<'a>, out_acc: u64, prev_char: Option<char>, prev_prev_row: Option<&[f32]>, prev_row: &[f32]) {
-        for tr in node.transitions() {
-            let b0 = tr.inp;
-            let o0 = out_acc.wrapping_add(tr.out.value());
-            let n0 = self.fst.node(tr.addr);
-            if b0 < 0x80 {
-                self.step(n0, o0, b0 as char, prev_char, prev_prev_row, prev_row);
-            } else if b0 & 0xE0 == 0xC0 {
-                for tr1 in n0.transitions() {
-                    let buf = [b0, tr1.inp];
-                    if let Ok(s) = std::str::from_utf8(&buf) {
-                        if let Some(ch) = s.chars().next() {
-                            let o1 = o0.wrapping_add(tr1.out.value());
-                            let n1 = self.fst.node(tr1.addr);
-                            self.step(n1, o1, ch, prev_char, prev_prev_row, prev_row);
-                        }
-                    }
-                }
-            } else if b0 & 0xF0 == 0xE0 {
-                for tr1 in n0.transitions() {
-                    let n1 = self.fst.node(tr1.addr);
-                    let o1 = o0.wrapping_add(tr1.out.value());
-                    for tr2 in n1.transitions() {
-                        let buf = [b0, tr1.inp, tr2.inp];
-                        if let Ok(s) = std::str::from_utf8(&buf) {
-                            if let Some(ch) = s.chars().next() {
-                                let o2 = o1.wrapping_add(tr2.out.value());
-                                let n2 = self.fst.node(tr2.addr);
-                                self.step(n2, o2, ch, prev_char, prev_prev_row, prev_row);
-                            }
-                        }
-                    }
-                }
-            }
+    /// Все объяснения набранного, от самого вероятного. Нужен и программе, и отладке.
+    pub fn hypotheses(&self, token: &str, ctx: &Ctx, set: &Settings) -> Vec<Hypothesis> {
+        let chars: Vec<char> = token.chars().collect();
+        if chars.is_empty() || chars.len() > MAX_WORD + 4 {
+            return Vec::new();
         }
+        let has_ru = chars.iter().any(|c| is_ru_letter(*c));
+        let has_en = chars.iter().any(|c| is_en_letter(*c));
+        let mut out = match (has_ru, has_en) {
+            (true, false) => self.explain_russian(&chars, ctx, set),
+            (false, true) => self.explain_latin(&chars, ctx, set),
+            (true, true) if set.layout_switch => self.explain_mixed(&chars, ctx, set),
+            _ => Vec::new(),
+        };
+        out.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        out
     }
 
-    fn step(
-        &mut self,
-        node: Node<'a>,
-        out_acc: u64,
-        cb: char,
-        prev_char: Option<char>,
-        prev_prev_row: Option<&[f32]>,
-        prev_row: &[f32],
-    ) {
-        let tlen = self.target.len();
-        let ins_cost = if prev_char == Some(cb) { 0.7 } else { 0.95 };
-        // Малый стек-буфер (слова до 60 символов)
-        let mut stack_buf = [0.0f32; 64];
-        let mut heap_buf: Vec<f32>;
-        let cur: &mut [f32] = if tlen + 1 <= 64 {
-            &mut stack_buf[..tlen + 1]
-        } else {
-            heap_buf = vec![0.0f32; tlen + 1];
-            &mut heap_buf
-        };
-
-        cur[0] = prev_row[0] + ins_cost;
-        let mut min_val = cur[0];
-
-        for i in 1..=tlen {
-            let ca = self.target[i - 1];
-            let sc = sub_cost_fn(ca, cb, self.lang);
-            let del_cost = if i > 1 && self.target[i - 1] == self.target[i - 2] { 0.7 } else { 1.0 };
-            let mut v = (cur[i - 1] + del_cost)
-                .min(prev_row[i] + ins_cost)
-                .min(prev_row[i - 1] + sc);
-            if i > 1 {
-                if let (Some(pc), Some(ppr)) = (prev_char, prev_prev_row) {
-                    if ca == pc && self.target[i - 2] == cb {
-                        v = v.min(ppr[i - 2] + 0.55);
-                    }
-                }
-            }
-            cur[i] = v;
-            if v < min_val {
-                min_val = v;
+    /// Главная функция: чем заменить `token` (слово вместе с прилипшими знаками).
+    pub fn analyze(&self, token: &str, ctx: &Ctx, set: &Settings) -> Option<Correction> {
+        let hyps = self.hypotheses(token, ctx, set);
+        let best = hyps.first()?;
+        let fix = best.fix.as_ref()?;
+        // Одинаковые ответы, пришедшие разными путями, складываются, а не спорят.
+        let mut rest = f32::INFINITY;
+        let mut same = best.cost;
+        for h in &hyps[1..] {
+            match &h.fix {
+                Some(f) if f.corrected == fix.corrected => same = either(same, h.cost),
+                _ => rest = either(rest, h.cost),
             }
         }
+        let odds = rest - same;
+        (odds >= fix.odds).then(|| Correction { odds, ..fix.clone() })
+    }
 
-        // Учитываем, что транспозиция может подтянуть значение с предыдущей строки (0.55 + prev_row_min)
-        let prev_min = prev_row.iter().copied().fold(f32::MAX, f32::min);
-        let lower_bound = min_val.min(prev_min + 0.55);
-        // Динамическая отсечка: если даже с макс. бонусом за частоту (~0.25) лучше не станет — выходим!
-        let limit = self.max_cost.min(self.best_score + 0.30);
-        if lower_bound > limit {
+    /// Порог для конкретной замены.
+    fn bar(&self, len: usize, known: bool, ctx: &Ctx) -> f32 {
+        let p = &self.params;
+        let mut bar = p.threshold;
+        if known {
+            bar += p.extra_known;
+        }
+        if ctx.partial || ctx.no_undo {
+            bar += p.extra_blind;
+        }
+        if len <= 3 {
+            bar += p.extra_short;
+        }
+        bar
+    }
+
+    fn evidence(&self, core: &str, set: &Settings) -> f32 {
+        let n = set
+            .reverts
+            .and_then(|r| r.get(&core.to_lowercase()))
+            .copied()
+            .unwrap_or(0);
+        self.params.revert_evidence * n as f32
+    }
+
+    /// Набрано кириллицей.
+    fn explain_russian(&self, chars: &[char], ctx: &Ctx, set: &Settings) -> Vec<Hypothesis> {
+        let is_core = |c: &char| is_ru_letter(*c);
+        let l = chars.iter().position(is_core).unwrap_or(0);
+        let r = chars.iter().rposition(is_core).map_or(0, |i| i + 1);
+        let core: String = chars[l..r].iter().collect();
+        let tail: String = chars[r..].iter().collect();
+        if !chars[..l].iter().all(|c| OPENING.contains(*c))
+            || !tail.chars().all(|c| CLOSING.contains(c))
+            || is_user_word(&core, set.user_words)
+        {
+            return Vec::new();
+        }
+        let case = case_of(&core);
+        let Some(w) = encode(&core, Lang::Ru) else { return Vec::new() };
+        if w.len() > MAX_WORD || stretched(&w) || matches!(case, Case::Upper | Case::Mixed) {
+            return Vec::new();
+        }
+        let known = self.ru.lookup(&w).is_some();
+        let lang = self.lang_cost(Lang::Ru, ctx.prev_lang);
+        let keep = lang + self.keep_cost(&w, Lang::Ru, case, ctx) - self.evidence(&core, set);
+        let mut out = vec![Hypothesis { cost: keep, fix: None }];
+
+        if set.autocorrect && w.len() >= set.min_len.max(2) {
+            let bar = self.bar(w.len(), known, ctx);
+            if let Some(right) = self.habits.get(normal(&core).as_str()) {
+                let kind = if right.contains(' ') { CorrectionKind::Split } else { CorrectionKind::Typo };
+                let corrected = format!("{}{tail}", preserve_case(&core, right));
+                let fix = Correction { original: format!("{core}{tail}"), corrected, kind, switch_to: None, odds: bar };
+                // Осознанный откат по-прежнему сильнее.
+                let cost = keep - bar - 1.5 + self.evidence(&core, set);
+                out.push(Hypothesis { cost, fix: Some(fix) });
+                return out;
+            }
+            for hit in self.ru.search(&w, keep - lang - bar, 5.0) {
+                let text = restore_yo(&core, &decode(&hit.word, Lang::Ru));
+                let kind = if text.contains(' ') { CorrectionKind::Split } else { CorrectionKind::Typo };
+                out.push(Hypothesis {
+                    cost: lang + hit.cost,
+                    fix: Some(Correction {
+                        original: format!("{core}{tail}"),
+                        corrected: format!("{}{tail}", preserve_case(&core, &text)),
+                        kind,
+                        switch_to: None,
+                        odds: bar,
+                    }),
+                });
+            }
+            if l == 0 && !ctx.partial {
+                self.explain_pair(&core, &tail, &w, keep, bar, ctx, set, &mut out);
+            }
+        }
+        if set.layout_switch {
+            self.explain_english_in_russian(&core, &tail, known, ctx, &mut out);
+            self.explain_tiny_neighbour(&core, &tail, &w, ctx, &mut out);
+        }
+        out
+    }
+
+    /// Слово вместе с предыдущим. Пробел — обычный символ, поэтому один и тот же поиск
+    /// находит и лишний пробел («при вет»), и подсказку соседа («не зеаю» → «не знаю»).
+    #[allow(clippy::too_many_arguments)]
+    fn explain_pair(
+        &self,
+        core: &str,
+        tail: &str,
+        w: &[u8],
+        keep: f32,
+        bar: f32,
+        ctx: &Ctx,
+        set: &Settings,
+        out: &mut Vec<Hypothesis>,
+    ) {
+        let Some(prev) = ctx.prev else { return };
+        let Some(pw) = encode(prev, Lang::Ru) else { return };
+        if pw.is_empty()
+            || stretched(&pw)
+            || pw.len() + w.len() >= MAX_WORD
+            || matches!(case_of(prev), Case::Mixed)
+            || (case_of(prev) == Case::Upper && pw.len() > 1)
+            || is_user_word(prev, set.user_words)
+        {
             return;
         }
-
-        let saved_len = self.cur_word.len();
-        self.cur_word.push(cb);
-        let depth = self.cur_word.chars().count();
-
-        if node.is_final() {
-            let cost = cur[tlen];
-            if cost <= self.max_cost {
-                let freq = out_acc.wrapping_add(node.final_output().value());
-                let score = cost - 0.035 * ((freq + 1) as f64).log10() as f32;
-                if score < self.best_score {
-                    self.best_score = score;
-                    self.best = Some((self.cur_word.clone(), cost, freq));
+        let mut typed = pw.clone();
+        typed.extend(encode(" ", Lang::Ru).unwrap_or_default());
+        typed.extend_from_slice(w);
+        // Пара целиком против «предыдущее слово верное»: вычитаем его цену, чтобы
+        // сравнивать на одной шкале с объяснениями одного слова.
+        let shift = self.lang_cost(Lang::Ru, ctx.prev_lang)
+            - (self.keep_cost(&pw, Lang::Ru, case_of(prev), &Ctx::default()) - self.evidence(prev, set));
+        if let Some(c) = self.ru.lookup(&typed) {
+            out.push(Hypothesis { cost: c + shift, fix: None });
+        }
+        let prev_known = self.ru.lookup(&pw).is_some();
+        for hit in self.ru.search(&typed, keep - shift - bar, 4.0) {
+            let text = decode(&hit.word, Lang::Ru);
+            let (original, corrected, kind, odds) = match text.split_once(' ') {
+                Some((a, b)) => {
+                    let b = if encode(b, Lang::Ru).as_deref() == Some(w) {
+                        core.to_string()
+                    } else {
+                        preserve_case(core, &restore_yo(core, b))
+                    };
+                    if encode(a, Lang::Ru).as_deref() == Some(&pw[..]) {
+                        (format!("{core}{tail}"), format!("{b}{tail}"), CorrectionKind::Typo, bar)
+                    } else if prev_known {
+                        // «языка программирования» верно, хотя «язык программирования» чаще:
+                        // верное слово из-за одного соседа не меняем.
+                        continue;
+                    } else {
+                        let a = preserve_case(prev, &restore_yo(prev, a));
+                        (format!("{prev} {core}{tail}"), format!("{a} {b}{tail}"), CorrectionKind::Typo, bar + 1.0)
+                    }
                 }
-            }
+                None => (
+                    format!("{prev} {core}{tail}"),
+                    match text.split_once('-') {
+                        // «Лос Анджелес» → «Лос-Анджелес»: регистр у каждой половины свой.
+                        Some((a, b)) if !b.contains('-') => {
+                            format!("{}-{}{tail}", preserve_case(prev, a), preserve_case(core, b))
+                        }
+                        _ => format!("{}{tail}", preserve_case(prev, &text)),
+                    },
+                    CorrectionKind::Join,
+                    bar + 1.0,
+                ),
+            };
+            out.push(Hypothesis {
+                cost: hit.cost + shift,
+                fix: Some(Correction { original, corrected, kind, switch_to: None, odds }),
+            });
         }
-
-        if depth < self.max_depth && node.len() > 0 {
-            self.for_each_char(node, out_acc, Some(cb), Some(prev_row), cur);
-        }
-        self.cur_word.truncate(saved_len);
     }
 
-    fn dfs(
-        &mut self,
-        node: Node<'a>,
-        out_acc: u64,
-        prev_char: Option<char>,
-        prev_prev_row: Option<&[f32]>,
-        prev_row: &[f32],
+    /// «я yt знаю» → «я не знаю»: само по себе «yt» ничего не доказывает, но вместе со
+    /// следующим словом получается частое сочетание.
+    fn explain_tiny_neighbour(&self, core: &str, tail: &str, w: &[u8], ctx: &Ctx, out: &mut Vec<Hypothesis>) {
+        let Some(tiny) = ctx.prev_tiny_latin else { return };
+        let alt = switch_layout(tiny, Lang::Ru);
+        if !RU_SHORT.contains(&normal(&alt).as_str()) || EN_SHORT_KEEP.contains(&tiny.to_lowercase().as_str()) {
+            return;
+        }
+        let phrase = encode(&alt, Lang::Ru).zip(encode(" ", Lang::Ru)).map(|(a, s)| [&a[..], &s[..], w].concat());
+        let Some(cost) = phrase.and_then(|p| self.ru.lookup(&p)) else { return };
+        let Some(latin) = encode(tiny, Lang::En) else { return };
+        let as_is = self.params.lang_switch
+            + self.keep_cost(&latin, Lang::En, Case::Lower, &Ctx { prose_only: ctx.prose_only, ..Ctx::default() });
+        out.push(Hypothesis {
+            cost: cost + self.params.layout_slip - as_is,
+            fix: Some(Correction {
+                original: format!("{tiny} {core}{tail}"),
+                corrected: format!("{alt} {core}{tail}"),
+                kind: CorrectionKind::Layout,
+                switch_to: None,
+                // Частое сочетание — довод сильнее обычного, порог чуть ниже.
+                odds: self.bar(w.len().max(4), false, ctx) - self.params.phrase_bonus,
+            }),
+        });
+    }
+
+    /// «руддщ» → «hello»: английское слово в русской раскладке.
+    fn explain_english_in_russian(
+        &self,
+        core: &str,
+        tail: &str,
+        known: bool,
+        ctx: &Ctx,
+        out: &mut Vec<Hypothesis>,
     ) {
-        self.for_each_char(node, out_acc, prev_char, prev_prev_row, prev_row);
-    }
-}
-
-pub struct SmartCorrector {
-    pub ru: SymSpellIndex,
-    pub en: SymSpellIndex,
-}
-
-impl SmartCorrector {
-    pub fn new(ru: SymSpellIndex, en: SymSpellIndex) -> Self {
-        Self { ru, en }
-    }
-
-    pub fn load_default(dict_dir: &Path) -> Self {
-        let ru_txt = dict_dir.join("ru.txt");
-        let ru_extra = dict_dir.join("ru_extra.txt");
-        let ru_fst = dict_dir.join("ru.fst");
-        let en_txt = dict_dir.join("en.txt");
-        let en_fst = dict_dir.join("en.fst");
-
-        let ru = SymSpellIndex::load_cached_fst(
-            Lang::Ru,
-            &[(&ru_txt, 120_000), (&ru_extra, 20_000)],
-            &ru_fst,
-        );
-        let en = SymSpellIndex::load_cached_fst(Lang::En, &[(&en_txt, 50_000)], &en_fst);
-        Self { ru, en }
-    }
-
-    pub fn try_split(&self, word: &str, lang: Lang) -> Option<String> {
+        let switched = switch_layout(core, Lang::En);
+        let word = switched.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        let after = &switched[word.len()..];
+        let n = word.chars().count();
+        if n == 0 || !word.chars().all(|c| c.is_ascii_alphabetic()) {
+            return;
+        }
         let low = word.to_lowercase();
-        let chars: Vec<char> = low.chars().collect();
+        let short_ok = low == "i" || low == "a" || EN_SHORT_KEEP.contains(&low.as_str());
+        if n <= 2 && (!short_ok || (n == 1 && !ctx.wrong_layout)) {
+            return;
+        }
+        // Верное русское слово в русском тексте: переводить его в «hey» не с чего.
+        if known && ctx.prev_lang == Some(Lang::Ru) && !ctx.wrong_layout {
+            return;
+        }
+        let Some(w) = encode(word, Lang::En) else { return };
+        let Some(prior) = self.en.lookup(&w) else { return };
+        let layout = self.layout_cost(Lang::Ru, ctx);
+        let after: String = after.chars().map(|c| if c == '/' { '.' } else { c }).collect();
+        let tail_new: String = tail.chars().map(|c| switch_punct(c, Lang::En)).collect();
+        out.push(Hypothesis {
+            cost: self.lang_cost(Lang::En, ctx.prev_lang) + layout + prior,
+            fix: Some(Correction {
+                original: format!("{core}{tail}"),
+                corrected: format!("{word}{after}{tail_new}"),
+                kind: CorrectionKind::Layout,
+                switch_to: Some(Lang::En),
+                odds: self.bar(n.max(4), known, ctx),
+            }),
+        });
+    }
+
+    /// «gривет»: раскладку переключили на ходу, и начало слова осталось латиницей.
+    fn explain_mixed(&self, chars: &[char], ctx: &Ctx, set: &Settings) -> Vec<Hypothesis> {
+        let r = chars.iter().rposition(|c| c.is_alphabetic()).map_or(0, |i| i + 1);
+        let core: String = chars[..r].iter().collect();
+        let tail: String = chars[r..].iter().collect();
+        let alt = switch_layout(&core, Lang::Ru);
+        if r < 3
+            || !tail.chars().all(|c| CLOSING.contains(c))
+            || matches!(case_of(&alt), Case::Upper | Case::Mixed)
+            || is_user_word(&core, set.user_words)
+        {
+            return Vec::new();
+        }
+        let Some(prior) = encode(&alt, Lang::Ru).and_then(|w| self.ru.lookup(&w)) else {
+            return Vec::new();
+        };
+        vec![
+            Hypothesis { cost: 2.0 + r as f32 * 3.4, fix: None },
+            Hypothesis {
+                cost: prior + 2.0,
+                fix: Some(Correction {
+                    original: format!("{core}{tail}"),
+                    corrected: format!("{alt}{tail}"),
+                    kind: CorrectionKind::Layout,
+                    switch_to: None,
+                    odds: self.bar(r, false, ctx),
+                }),
+            },
+        ]
+    }
+
+    /// Набрано латиницей.
+    fn explain_latin(&self, chars: &[char], ctx: &Ctx, set: &Settings) -> Vec<Hypothesis> {
         let n = chars.len();
-        if n < 5 {
-            return None;
+        let l = chars.iter().position(|c| is_en_letter(*c)).unwrap_or(0);
+        let r = chars.iter().rposition(|c| is_en_letter(*c)).map_or(0, |i| i + 1);
+        let core: String = chars[l..r].iter().collect();
+        let low = core.to_lowercase();
+        if is_user_word(&core, set.user_words) {
+            return Vec::new();
         }
-        let idx = match lang {
-            Lang::Ru => &self.ru,
-            Lang::En => &self.en,
-        };
-        if idx.contains(&low) {
-            return None;
+        let case = case_of(&core);
+        if matches!(case, Case::Upper | Case::Mixed) && core.chars().all(is_en_letter) {
+            return Vec::new();
         }
-        let min_freq = match lang {
-            Lang::Ru => 1_000u64,
-            Lang::En => 10_000u64,
+        let lang = self.lang_cost(Lang::En, ctx.prev_lang);
+        let encoded = encode(&core, Lang::En).filter(|w| w.len() <= MAX_WORD);
+        let plain = encoded.is_some() && core.chars().all(|c| is_en_letter(c) || c == '-');
+        let keep_word = match &encoded {
+            Some(_) if EN_SHORT_KEEP.contains(&low.as_str()) => 2.0,
+            Some(w) => self.keep_cost(w, Lang::En, case, ctx),
+            None => self.chained_cost(&chars[l..r]),
         };
-        let mut best: Option<(String, u64)> = None;
-        for i in 1..n {
-            let left: String = chars[..i].iter().collect();
-            let right: String = chars[i..].iter().collect();
-            if right.chars().count() < 2 {
-                continue;
-            }
-            if left.chars().count() == 1 {
-                if lang != Lang::Ru || !RU_SPLIT_PREFIXES.contains(&left.as_str()) {
+        let edges = edge_cost(&chars[..l], true) + edge_cost(&chars[r..], false);
+        let keep = lang + keep_word + edges - self.evidence(&core, set);
+        let mut out = vec![Hypothesis { cost: keep, fix: None }];
+
+        if set.layout_switch {
+            self.explain_russian_in_latin(chars, keep, ctx, &mut out);
+        }
+        let framed = chars[..l].iter().all(|c| OPENING.contains(*c))
+            && chars[r..].iter().all(|c| CLOSING.contains(*c));
+        if set.autocorrect && !ctx.prose_only && plain && framed && r - l >= set.min_len.max(2) {
+            let w = encoded.unwrap_or_default();
+            let known = self.en.lookup(&w).is_some();
+            let tail: String = chars[r..n].iter().collect();
+            // Латиница посреди русского текста — чаще название, чем опечатка.
+            let foreign = if ctx.prev_lang == Some(Lang::Ru) { self.params.extra_foreign } else { 0.0 };
+            let bar = self.bar(w.len(), known, ctx) + foreign;
+            for hit in self.en.search(&w, keep - lang - edges - bar, 5.0) {
+                let text = decode(&hit.word, Lang::En);
+                // Дефис поставили нарочно: верны и «sub-folder», и «subfolder».
+                if core.contains('-') && text == low.replace('-', "") {
                     continue;
                 }
+                let kind = if text.contains(' ') { CorrectionKind::Split } else { CorrectionKind::Typo };
+                out.push(Hypothesis {
+                    cost: lang + edges + hit.cost,
+                    fix: Some(Correction {
+                        original: format!("{core}{tail}"),
+                        corrected: format!("{}{tail}", preserve_case(&core, &text)),
+                        kind,
+                        switch_to: None,
+                        odds: bar,
+                    }),
+                });
             }
-            let lf = if left.chars().count() == 1 && lang == Lang::Ru {
-                100_000
-            } else {
-                idx.get_freq(&left)
-            };
-            let rf = idx.get_freq(&right);
-            if lf >= min_freq && rf >= min_freq {
-                let score = lf.min(rf);
-                if best.as_ref().map_or(true, |(_, bs)| score > *bs) {
-                    best = Some((format!("{left} {right}"), score));
+        }
+        out
+    }
+
+    /// «ghbdtn» → «привет»: русское слово в английской раскладке. Буквы х ъ ж э б ю ё
+    /// сидят на знаках, поэтому пробуем разные границы: где кончается слово и
+    /// начинается настоящая пунктуация.
+    fn explain_russian_in_latin(
+        &self,
+        chars: &[char],
+        keep: f32,
+        ctx: &Ctx,
+        out: &mut Vec<Hypothesis>,
+    ) {
+        let n = chars.len();
+        // «`имя`» — это код, а не буквы «ё».
+        if chars.iter().filter(|c| **c == '`').count() > 1 {
+            return;
+        }
+        let base = self.layout_cost(Lang::En, ctx) + self.lang_cost(Lang::Ru, ctx.prev_lang);
+        for lead in 0..=2usize.min(n) {
+            if !chars[..lead].iter().all(|c| OPENING.contains(*c)) {
+                break;
+            }
+            for cut in 0..=3usize.min(n - lead) {
+                let (word, tail) = (&chars[lead..n - cut], &chars[n - cut..]);
+                if word.is_empty() || !tail.iter().all(|c| CLOSING.contains(*c) || "/&^$".contains(*c)) {
+                    break;
+                }
+                let raw: String = word.iter().collect();
+                let alt = switch_layout(&raw, Lang::Ru);
+                if !alt.chars().all(|c| is_ru_letter(c) || c == '-')
+                    || !alt.chars().next().map_or(false, is_ru_letter)
+                    || !alt.chars().last().map_or(false, is_ru_letter)
+                    || !raw.chars().any(is_en_letter)
+                {
+                    continue;
+                }
+                let case = case_of(&alt);
+                if matches!(case, Case::Mixed) || (case == Case::Upper && word.len() > 1) {
+                    continue;
+                }
+                let Some(w) = encode(&alt, Lang::Ru) else { continue };
+                let len = w.len();
+                if len > MAX_WORD {
+                    continue;
+                }
+                if len <= 2 {
+                    let ok = RU_SHORT.contains(&normal(&alt).as_str());
+                    if !ok || (len == 1 && !(ctx.wrong_layout && ctx.prev_lang == Some(Lang::Ru))) {
+                        continue;
+                    }
+                }
+                let cost = base + edge_cost(&chars[..lead], true) + edge_cost(tail, false);
+                // «yt» в одиночку — слабый довод: дождёмся следующего слова, тогда
+                // переведём оба. В коде короткая латиница — ещё и имена переменных.
+                let weak = !ctx.wrong_layout && (len <= 2 || (ctx.prose_only && len <= 4));
+                let bar = self.bar(len.max(4), false, ctx) + if weak { self.params.extra_code } else { 0.0 };
+                let new_tail: String = tail.iter().map(|c| switch_punct(*c, Lang::Ru)).collect();
+                let original: String = chars[lead..].iter().collect();
+                let mut push = |cost: f32, text: String| {
+                    out.push(Hypothesis {
+                        cost,
+                        fix: Some(Correction {
+                            original: original.clone(),
+                            corrected: format!("{text}{new_tail}"),
+                            kind: CorrectionKind::Layout,
+                            switch_to: Some(Lang::Ru),
+                            odds: bar,
+                        }),
+                    });
+                };
+                if let Some(prior) = self.ru.lookup(&w) {
+                    push(cost + prior, alt.clone());
+                } else if len >= 4 {
+                    // Незнакомое слово узнаём только по буквам: если русским его делают
+                    // знаки («<kbd», «...args», «data['foo']»), это код.
+                    let signs = word.iter().filter(|c| !is_en_letter(**c)).count();
+                    if signs * 4 <= word.len() && is_en_letter(word[0]) && !word.contains(&'`') {
+                        push(cost + self.keep_cost(&w, Lang::Ru, case, ctx), alt.clone());
+                    }
+                    for hit in self.ru.search(&w, keep - cost - bar, 5.0) {
+                        let text = preserve_case(&alt, &restore_yo(&alt, &decode(&hit.word, Lang::Ru)));
+                        push(cost + hit.cost, text);
+                    }
                 }
             }
         }
-        best.map(|(s, _)| s)
     }
 
-    pub fn try_join(&self, prev: &str, curr: &str) -> Option<String> {
-        let pl = prev.to_lowercase();
-        let cl = curr.to_lowercase();
-        if pl.chars().count() < 2 || cl.chars().count() < 2 {
-            return None;
-        }
-        let script = detect_script(&cl);
-        if script != detect_script(&pl) {
-            return None;
-        }
-        let idx = match script {
-            Script::Ru => &self.ru,
-            Script::En => &self.en,
-            _ => return None,
-        };
-        if idx.contains(&cl) {
-            return None;
-        }
-        let joined = format!("{pl}{cl}");
-        if idx.contains(&joined) {
-            return Some(preserve_case(prev, &joined));
-        }
-        if let Some((cand, cost, _freq)) = idx.best_match(&joined) {
-            if cost <= 0.95 {
-                return Some(preserve_case(prev, &cand));
-            }
-        }
-        None
-    }
-
+    /// Упрощённый вход: одно слово без окружения.
     pub fn correct(
         &self,
         word: &str,
@@ -600,125 +911,8 @@ impl SmartCorrector {
         min_len: usize,
         prev_lang: Option<Lang>,
     ) -> Option<Correction> {
-        let char_len = word.chars().count();
-        if char_len == 0 {
-            return None;
-        }
-        let low = word.to_lowercase();
-        if user_words.contains(&low) {
-            return None;
-        }
-        if word.chars().any(|c| c.is_ascii_digit() || matches!(c, '_' | '/' | '@' | '\\')) {
-            return None;
-        }
-
-        // Контекстная раскладка для коротких 1–2 буквенных слов
-        if layout_switch && char_len < min_len {
-            if let Some(pl) = prev_lang {
-                let script = detect_script(word);
-                if pl == Lang::Ru && script == Script::En {
-                    if !EN_SHORT_KEEP.contains(&low.as_str()) {
-                        let switched = switch_layout(&low, Lang::Ru);
-                        if RU_SHORT_LAYOUT.contains(&switched.as_str()) {
-                            return Some(Correction {
-                                original: word.to_string(),
-                                corrected: preserve_case(word, &switched),
-                                kind: CorrectionKind::Layout,
-                            });
-                        }
-                    }
-                } else if pl == Lang::En && script == Script::Ru {
-                    if !RU_SHORT_LAYOUT.contains(&low.as_str()) {
-                        let switched = switch_layout(&low, Lang::En);
-                        if switched.chars().all(|c| c.is_ascii_alphabetic())
-                            && (switched == "i" || switched == "a" || EN_SHORT_KEEP.contains(&switched.as_str()))
-                        {
-                            return Some(Correction {
-                                original: word.to_string(),
-                                corrected: preserve_case(word, &switched),
-                                kind: CorrectionKind::Layout,
-                            });
-                        }
-                    }
-                }
-            }
-            return None;
-        }
-
-        let all_upper = char_len >= 2
-            && word.chars().any(|c| c.is_alphabetic())
-            && word.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
-        if all_upper {
-            return None;
-        }
-
-        if layout_switch && word.chars().any(is_extra_layout_char) {
-            let alt_ru = switch_layout(&low, Lang::Ru);
-            if alt_ru.chars().all(|c| c.is_alphabetic()) && self.ru.contains(&alt_ru) {
-                return Some(Correction {
-                    original: word.to_string(),
-                    corrected: preserve_case(word, &alt_ru),
-                    kind: CorrectionKind::Layout,
-                });
-            }
-        }
-
-        if word.chars().any(|c| !c.is_alphabetic()) {
-            return None;
-        }
-
-        let script = detect_script(word);
-        let (primary, secondary, other_lang) = match script {
-            Script::Ru => (&self.ru, &self.en, Lang::En),
-            Script::En => (&self.en, &self.ru, Lang::Ru),
-            _ => return None,
-        };
-
-        if primary.contains(&low) {
-            return None;
-        }
-
-        if layout_switch {
-            let switched = switch_layout(&low, other_lang);
-            if switched.chars().all(|c| c.is_alphabetic()) && secondary.contains(&switched) {
-                return Some(Correction {
-                    original: word.to_string(),
-                    corrected: preserve_case(word, &switched),
-                    kind: CorrectionKind::Layout,
-                });
-            }
-        }
-
-        if autocorrect {
-            let lang = match script {
-                Script::Ru => Lang::Ru,
-                _ => Lang::En,
-            };
-            if let Some((cand, cost, _freq)) = primary.best_match(&low) {
-                if cand != low {
-                    if cost >= 0.95 {
-                        if let Some(split) = self.try_split(&low, lang) {
-                            return Some(Correction {
-                                original: word.to_string(),
-                                corrected: preserve_case(word, &split),
-                                kind: CorrectionKind::Split,
-                            });
-                        }
-                    }
-                    return Some(Correction {
-                        original: word.to_string(),
-                        corrected: preserve_case(word, &cand),
-                        kind: CorrectionKind::Typo,
-                    });
-                }
-            } else if let Some(split) = self.try_split(&low, lang) {
-                return Some(Correction {
-                    original: word.to_string(),
-                    corrected: preserve_case(word, &split),
-                    kind: CorrectionKind::Split,
-                });
-            }
-        }
-        None
+        let ctx = Ctx { prev_lang, sentence_start: true, ..Ctx::default() };
+        let set = Settings { user_words, reverts: None, autocorrect, layout_switch, min_len };
+        self.analyze(word, &ctx, &set)
     }
 }
