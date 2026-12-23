@@ -1,0 +1,102 @@
+name: macOS
+
+on:
+  push:
+    branches: [main, 'v*', port/macos]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  PYTHONUNBUFFERED: 1
+
+jobs:
+  app:
+    runs-on: macos-26
+    timeout-minutes: 40
+    # О неудачах рабочих веток письма владельцу не нужны.
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: packaging/macos/build.sh
+      - name: Window for live tests
+        run: |
+          clang -fobjc-arc -O1 -Wall -Wno-deprecated-declarations -mmacosx-version-min=11.0 -arch arm64 -arch x86_64 \
+            -framework Cocoa -framework Carbon -o out/pad tests/live/macos/pad.m
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: out/*.dmg
+          compression-level: 0
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pad
+          path: out/pad
+      - name: Tests
+        run: cargo test --profile quick --no-default-features
+
+  # Старее пятнадцатой macOS у GitHub машин нет.
+  live:
+    needs: app
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15, macos-15-intel, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: got
+          pattern: '{macos,pad}'
+          merge-multiple: true
+      - name: Install
+        id: install
+        run: |
+          sw_vers
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/disk" got/*.dmg
+          cp -R "$RUNNER_TEMP/disk/SmartKeys.app" /Applications
+          hdiutil detach "$RUNNER_TEMP/disk"
+          chmod +x got/pad
+          mkdir shots
+      # Одна неудача не должна прятать остальные.
+      - name: Ordinary window
+        if: always() && steps.install.outcome == 'success'
+        timeout-minutes: 8
+        run: tests/live/twice.sh python3 tests/live/macos/live.py got/pad shots
+      - name: Terminal
+        if: always() && steps.install.outcome == 'success'
+        timeout-minutes: 5
+        run: tests/live/twice.sh python3 tests/live/macos/terminal.py got/pad shots
+      - name: Real programs
+        if: always() && steps.install.outcome == 'success'
+        timeout-minutes: 25
+        run: |
+          brew install --quiet --cask visual-studio-code || true
+          tests/live/twice.sh python3 tests/live/macos/programs.py got/pad shots
+      - name: Installed program
+        if: always() && steps.install.outcome == 'success'
+        timeout-minutes: 12
+        run: tests/live/twice.sh python3 tests/live/macos/app.py got/pad shots
+      - name: Gatekeeper
+        if: always() && steps.install.outcome == 'success'
+        timeout-minutes: 6
+        run: tests/live/twice.sh python3 tests/live/macos/gatekeeper.py got/pad shots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: shots-${{ matrix.os }}
+          path: shots
