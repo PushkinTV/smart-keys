@@ -23,6 +23,8 @@ const RETURN_LIMIT: usize = 40;
 const RECENT_LIMIT: usize = 30;
 /// Под этим именем оболочка сообщает о собственном окне настроек.
 pub const SETTINGS_WINDOW: &str = "smart_keys_settings";
+/// Под этим — программу, которую узнать не удалось: вдруг там терминал или пароль.
+pub const UNKNOWN_APP: &str = "?";
 
 /// Русские слова в одну-две буквы, которые переводим вслед за соседом:
 /// «z gjitk» → «я пошел», хотя одиночное «z» ничего не доказывает.
@@ -167,6 +169,7 @@ impl TypingEngine {
         match process {
             Some(SETTINGS_WINDOW) if !self.trying => AppMode::Off,
             Some(SETTINGS_WINDOW) => AppMode::Full,
+            Some(UNKNOWN_APP) => AppMode::ProseOnly,
             _ => self.config.mode_of(process),
         }
     }

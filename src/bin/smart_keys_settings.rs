@@ -56,6 +56,8 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
+    gdk_pixbuf::glib::set_prgname(Some(system::WINDOW_NAME));
     let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
     let to_loop = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -91,7 +93,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             Event::UserEvent(Message::FromProgram(line)) => {
                 let message: Value = serde_json::from_str(&line).unwrap_or_default();
                 match message["type"].as_str() {
-                    Some("show") => show(&window, &webview),
+                    Some("show") => {
+                        #[cfg(target_os = "linux")]
+                        message["token"].as_str().into_iter().for_each(|token| let_forward(&window, token));
+                        show(&window, &webview);
+                        #[cfg(target_os = "linux")]
+                        system::bring_forward();
+                    }
                     Some(_) => {
                         config = message["config"].as_str().unwrap_or_default().into();
                         give(&webview, &line);
@@ -163,8 +171,31 @@ fn give(webview: &WebView, json: &str) {
 fn show(window: &Window, webview: &WebView) {
     window.set_minimized(false);
     window.set_visible(true);
+    #[cfg(target_os = "linux")]
+    touch(window);
     window.set_focus();
     let _ = webview.focus();
+}
+
+/// X11 пускает вперёд только окно, которым человек занимался позже всех. Показать это окно он
+/// попросил сейчас.
+#[cfg(target_os = "linux")]
+fn touch(window: &Window) {
+    use gtk::prelude::{Cast, WidgetExt};
+    use tao::platform::unix::WindowExtUnix;
+    let own = window.gtk_window().window().and_then(|window| window.downcast::<gdkx11::X11Window>().ok());
+    if let Some(own) = own {
+        own.set_user_time(gdkx11::x11_get_server_time(&own));
+    }
+}
+
+/// Wayland не пускает вперёд окно, которое само об этом попросило. Нужен пропуск: рабочий
+/// стол выдаёт его, когда человек щёлкает по значку или запускает программу.
+#[cfg(target_os = "linux")]
+fn let_forward(window: &Window, token: &str) {
+    use gtk::prelude::GtkWindowExt;
+    use tao::platform::unix::WindowExtUnix;
+    window.gtk_window().set_startup_id(token);
 }
 
 /// Цвет страницы: виден, пока она не нарисована и когда окно растягивают.
