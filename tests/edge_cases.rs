@@ -4,6 +4,9 @@
 //! URL/пути/почты, смешанный RU+EN, эмодзи, откаты всех видов, контекстная
 //! раскладка 1–2 букв, секреты, склейки/разделения, конфиг и детерминированный fuzz.
 
+mod apps;
+
+use apps::{BROWSER, CHAT, DESIGN, EDITOR, GOOGLE_KEY, PASSWORDS, TERMINAL};
 use smart_keys::config::{load_config, save_config, AppConfig, AppMode};
 use smart_keys::corrector::{CorrectionKind, SmartCorrector};
 use smart_keys::lexicon::Lexicon;
@@ -629,7 +632,7 @@ fn secret_inside_url_is_detected() {
 fn two_different_secrets_on_one_line_both_warn() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
     let mut warns: Vec<&'static str> = Vec::new();
-    let line = "sk-ant-api03-1234567890abcdefghijklmno AIzaSyA1234567890abcdefghijklmnopqrstuv";
+    let line = format!("sk-ant-api03-1234567890abcdefghijklmno {GOOGLE_KEY}");
     for ch in line.chars() {
         if let Action::WarnSecret(label) = engine.on_char(ch, Some("telegram.exe")) {
             warns.push(label);
@@ -779,12 +782,11 @@ fn stray_space_inside_a_word_is_removed() {
 #[test]
 fn excluded_processes_are_case_insensitive_and_none_is_not_excluded() {
     let engine = TypingEngine::new(main_corrector(), AppConfig::default());
-    assert!(engine.is_excluded(Some("KeePass.EXE")));
-    assert!(engine.is_excluded(Some("League of Legends.exe")));
-    assert!(engine.is_excluded(Some("acad.exe")));
+    assert!(engine.is_excluded(Some(&PASSWORDS.to_uppercase())));
+    assert!(engine.is_excluded(Some(DESIGN)));
     // Терминалы и редакторы кода больше не выключены: там правится русский текст.
-    assert!(!engine.is_excluded(Some("Code.exe")));
-    assert!(!engine.is_excluded(Some("cmd.exe")));
+    assert!(!engine.is_excluded(Some(&EDITOR.to_uppercase())));
+    assert!(!engine.is_excluded(Some(TERMINAL)));
     assert!(!engine.is_excluded(None));
     assert!(!engine.is_excluded(Some("notepad.exe")));
 }
@@ -792,7 +794,7 @@ fn excluded_processes_are_case_insensitive_and_none_is_not_excluded() {
 #[test]
 fn excluded_process_blocks_typing_and_none_process_allows_it() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
-    let mut app = VirtualApp::new("KEEPASSXC.EXE");
+    let mut app = VirtualApp::new(PASSWORDS.to_uppercase().leak());
     app.type_str(&mut engine, "првиет ");
     assert_eq!(app.text, "првиет ");
     assert_eq!(engine.stats.typos_fixed, 0);
@@ -868,7 +870,7 @@ fn config_unknown_fields_and_partial_defaults() {
     assert!(cfg.secret_guard);
     assert_eq!(cfg.min_word_len, 3);
     assert_eq!(cfg.auto_whitelist_after, 2);
-    assert!(cfg.excluded_set().contains("keepass.exe"));
+    assert!(cfg.excluded_set().contains(PASSWORDS));
     cleanup(&dir);
 }
 
@@ -880,7 +882,7 @@ fn config_corrupt_json_and_invalid_utf8_fallback() {
     std::fs::write(&path, "{ not valid json !!!").unwrap();
     let cfg = load_config(&path);
     assert!(cfg.enabled);
-    assert!(cfg.excluded_set().contains("keepass.exe"));
+    assert!(cfg.excluded_set().contains(PASSWORDS));
 
     std::fs::write(&path, vec![0xFFu8, 0xFE, 0x00, 0x80, 0x81]).unwrap();
     let cfg2 = load_config(&path);
@@ -914,7 +916,7 @@ fn config_missing_file_creates_defaults() {
     let cfg = load_config(&path);
     assert!(path.exists());
     assert!(cfg.enabled);
-    assert!(cfg.excluded_set().contains("keepass.exe"));
+    assert!(cfg.excluded_set().contains(PASSWORDS));
     let loaded = load_config(&path);
     assert!(loaded.enabled);
     cleanup(&dir);
@@ -952,8 +954,8 @@ fn fuzz_6000_random_events_no_panic() {
         None,
         Some("notepad.exe"),
         Some("telegram.exe"),
-        Some("cmd.exe"),
-        Some("CMD.EXE"),
+        Some(TERMINAL),
+        Some(EDITOR),
     ];
 
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
@@ -1061,7 +1063,7 @@ fn erase(app: &mut VirtualApp, engine: &mut TypingEngine, n: usize) {
 #[test]
 fn code_editor_fixes_russian_and_leaves_code_alone() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
-    let mut app = VirtualApp::new("Code.exe");
+    let mut app = VirtualApp::new(EDITOR.to_uppercase().leak());
     app.type_str(&mut engine, "првиет, скинь файл config.json и сделай git psuh teh wrold ");
     assert_eq!(app.text, "привет, скинь файл config.json и сделай git psuh teh wrold ");
 
@@ -1074,14 +1076,14 @@ fn code_editor_fixes_russian_and_leaves_code_alone() {
 #[test]
 fn code_editor_still_converts_forgotten_layout() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
-    let mut app = VirtualApp::new("code.exe");
+    let mut app = VirtualApp::new(EDITOR);
     app.type_str(&mut engine, "ghbdtn, rfr ltkf ");
     assert_eq!(app.text, "привет, как дела ");
 }
 
 #[test]
 fn lone_latin_word_with_enter_is_a_password_in_terminal_and_browser() {
-    for (process, expected) in [("cmd.exe", "ghbdtn\n"), ("chrome.exe", "ghbdtn\n"), ("telegram.exe", "привет\n")] {
+    for (process, expected) in [(TERMINAL, "ghbdtn\n"), (BROWSER, "ghbdtn\n"), (CHAT, "привет\n")] {
         let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
         let mut app = VirtualApp::new(process);
         app.type_str(&mut engine, "ghbdtn\n");
@@ -1092,7 +1094,7 @@ fn lone_latin_word_with_enter_is_a_password_in_terminal_and_browser() {
 #[test]
 fn tab_completion_in_terminal_is_not_touched() {
     let mut engine = TypingEngine::new(main_corrector(), AppConfig::default());
-    let mut app = VirtualApp::new("windowsterminal.exe");
+    let mut app = VirtualApp::new(TERMINAL);
     app.type_str(&mut engine, "привет првиет\t");
     assert_eq!(app.text, "привет првиет\t");
 }
@@ -1273,16 +1275,19 @@ fn old_config_is_migrated() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         &path,
-        r#"{"enabled": true, "min_word_len": 3, "user_words": ["рилс"],
-            "excluded_processes": ["Code.exe", "cmd.exe", "keepass.exe", "myapp.exe"],
-            "revert_counts": {"баный": 1}, "typo_stats": {"сеглдня -> сегодня": 4}}"#,
+        serde_json::json!({
+            "enabled": true, "min_word_len": 3, "user_words": ["рилс"],
+            "excluded_processes": [EDITOR.to_uppercase(), TERMINAL, PASSWORDS, "myapp.exe"],
+            "revert_counts": { "баный": 1 }, "typo_stats": { "сеглдня -> сегодня": 4 },
+        })
+        .to_string(),
     )
     .unwrap();
     let cfg = load_config(&path);
     // Терминалы и редакторы переехали в «только русский текст», остальное на месте.
-    assert_eq!(cfg.mode_of(Some("code.exe")), AppMode::ProseOnly);
-    assert_eq!(cfg.mode_of(Some("CMD.EXE")), AppMode::ProseOnly);
-    assert_eq!(cfg.mode_of(Some("keepass.exe")), AppMode::Off);
+    assert_eq!(cfg.mode_of(Some(EDITOR)), AppMode::ProseOnly);
+    assert_eq!(cfg.mode_of(Some(&TERMINAL.to_uppercase())), AppMode::ProseOnly);
+    assert_eq!(cfg.mode_of(Some(PASSWORDS)), AppMode::Off);
     assert_eq!(cfg.mode_of(Some("MyApp.exe")), AppMode::Off);
     assert_eq!(cfg.mode_of(Some("telegram.exe")), AppMode::Full);
     assert!(cfg.user_words_set().contains("рилс"));
@@ -1292,9 +1297,9 @@ fn old_config_is_migrated() {
     assert!(!saved.contains("typo_stats") && !saved.contains("сеглдня"), "{saved}");
     // Второй раз переносить нечего: выбор человека не затирается.
     let mut cfg = cfg;
-    cfg.set_mode("code.exe", AppMode::Off);
+    cfg.set_mode(EDITOR, AppMode::Off);
     save_config(&cfg, &path).unwrap();
-    assert_eq!(load_config(&path).mode_of(Some("code.exe")), AppMode::Off);
+    assert_eq!(load_config(&path).mode_of(Some(EDITOR)), AppMode::Off);
     cleanup(&dir);
 }
 

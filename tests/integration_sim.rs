@@ -1,3 +1,6 @@
+mod apps;
+
+use apps::{DESIGN, EDITOR, GOOGLE_KEY, PASSWORDS, TERMINAL};
 use smart_keys::config::{load_config, save_config, AppConfig};
 use smart_keys::corrector::SmartCorrector;
 use smart_keys::lexicon::Lexicon;
@@ -149,7 +152,7 @@ fn test_secrets_detection_and_luhn() {
         Some("OpenAI / DeepSeek API key")
     );
     assert_eq!(
-        detect_secret("g AIzaSyA1234567890abcdefghijklmnopqrstuv"),
+        detect_secret(&format!("g {GOOGLE_KEY}")),
         Some("Google API key")
     );
     assert_eq!(
@@ -186,9 +189,9 @@ fn test_multi_app_realistic_typing_simulation() {
 
     let mut tg = VirtualApp::new("telegram.exe");
     let mut obsidian = VirtualApp::new("obsidian.exe");
-    let mut cmd = VirtualApp::new("cmd.exe");
-    let mut vscode = VirtualApp::new("code.exe");
-    let mut keepass = VirtualApp::new("keepassxc.exe");
+    let mut cmd = VirtualApp::new(TERMINAL);
+    let mut vscode = VirtualApp::new(EDITOR);
+    let mut keepass = VirtualApp::new(PASSWORDS);
 
     // 1. Печатаем в Telegram: опечатки, знаки, раскладка
     tg.type_str(&mut engine, "Првиет, сеглдня [jhjij! ");
@@ -256,7 +259,7 @@ fn test_multi_app_realistic_typing_simulation() {
     assert_eq!(tg.warnings[0], "Anthropic API key");
 
     // Новая строка сбрасывает флаг спама
-    tg.type_str(&mut engine, "\nAIzaSyA1234567890abcdefghijklmnopqrstuv");
+    tg.type_str(&mut engine, &format!("\n{GOOGLE_KEY}"));
     assert_eq!(tg.warnings.len(), 2);
     assert_eq!(tg.warnings[1], "Google API key");
 
@@ -295,10 +298,8 @@ fn test_config_persistence_and_corrupt_recovery() {
     let legacy = load_config(&path);
     assert!(legacy.auto_pause_fullscreen);
     let excl = legacy.excluded_set();
-    assert!(excl.contains("cs2.exe"));
-    assert!(excl.contains("dota2.exe"));
-    assert!(excl.contains("acad.exe"));
-    assert!(excl.contains("blender.exe"));
+    assert!(excl.contains(PASSWORDS));
+    assert!(excl.contains(DESIGN));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

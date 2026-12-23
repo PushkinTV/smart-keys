@@ -1,14 +1,13 @@
 //! Проверка на настоящих словарях `ru.skd` и `en.skd`. В репозитории их может не быть
 //! (собираются из открытых источников) — тогда тесты пропускаются.
 
+mod apps;
+
+use apps::{CHAT, EDITOR, TERMINAL};
 use smart_keys::config::AppConfig;
 use smart_keys::corrector::SmartCorrector;
 use smart_keys::engine::{Action, TypingEngine};
 use std::path::PathBuf;
-
-const CHAT: &str = "telegram.exe";
-const EDITOR: &str = "code.exe";
-const TERMINAL: &str = "windowsterminal.exe";
 
 fn engine() -> Option<TypingEngine> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dictionaries");
