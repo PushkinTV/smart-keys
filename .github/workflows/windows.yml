@@ -28,6 +28,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Tests
         run: cargo test --profile quick
+      - name: Settings page
+        run: |
+          npm install --silent --no-audit --no-fund --prefix "$env:RUNNER_TEMP\pw" playwright
+          $env:PLAYWRIGHT = "$env:RUNNER_TEMP\pw\node_modules\playwright"
+          node "$env:PLAYWRIGHT\cli.js" install chromium --only-shell
+          cargo build --profile quick --example panel_sim
+          node scripts/panel_test.cjs
 
   app:
     runs-on: windows-latest
@@ -59,6 +66,11 @@ jobs:
         run: python scripts/live_console_test.py out/SmartKeys/smart_keys.exe
       - name: Settings window
         run: |
+          # Программа здесь работает от администратора, и отладочный порт движок окна
+          # берёт только отсюда.
+          $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item $key -Force | Out-Null
+          New-ItemProperty $key -Name smart_keys_settings.exe -Value '--remote-debugging-port=9341' | Out-Null
           npm install --silent --no-audit --no-fund --prefix "$env:RUNNER_TEMP\pw" playwright-core
           $env:PLAYWRIGHT = "$env:RUNNER_TEMP\pw\node_modules\playwright-core"
           New-Item -ItemType Directory shots | Out-Null

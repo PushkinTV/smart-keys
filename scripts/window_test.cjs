@@ -7,7 +7,7 @@
 // на обычном: добавляются настоящие клавиши, мышь, автозапуск и второй запуск. Это для
 // пустой машины: проверка печатает сама и меняет автозапуск.
 const { spawn, execFileSync } = require('child_process');
-const fs = require('fs'), os = require('os'), path = require('path'), readline = require('readline');
+const fs = require('fs'), net = require('net'), os = require('os'), path = require('path'), readline = require('readline');
 const { chromium } = require(process.env.PLAYWRIGHT || 'playwright');
 
 const args = process.argv.slice(2);
@@ -21,8 +21,8 @@ const config = path.join(own, 'config.json');
 const port = 9341;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-let bad = 0;
-const check = (name, ok, more = '') => { if (!ok) bad++; console.log(ok ? '  ok ' : 'СБОЙ ', name, more); };
+const failed = [];
+const check = (name, ok, more = '') => { if (!ok) failed.push(name); console.log(ok ? '  ok ' : 'СБОЙ ', name, more); };
 /** Ждёт, пока `what` вернёт что-нибудь: [ответ, сколько ждали]. */
 const until = async (what, limit = 8000) => {
   const start = Date.now();
@@ -46,7 +46,14 @@ const measure = (pid, main) => JSON.parse(execFileSync('powershell', ['-NoProfil
   @{ window = [int]((Get-Process -Id $ids | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB); main = [int]((Get-Process -Id ${main}).PrivateMemorySize64 / 1MB)
      net = @($net | ForEach-Object { (Get-Process -Id $_.OwningProcess).ProcessName + ' ' + $_.RemoteAddress + ':' + $_.RemotePort }) } | ConvertTo-Json -Compress`], { encoding: 'utf8' }));
 
+/** Свободен ли порт: иначе ответит окно, оставшееся от прошлого запуска. */
+const portIsFree = () => new Promise(done => {
+  const server = net.createServer().once('error', () => done(false)).once('listening', () => server.close(() => done(true)));
+  server.listen(port, '127.0.0.1');
+});
+
 (async () => {
+  if (!await portIsFree()) throw new Error(`порт ${port} занят: закройте окно от прошлой проверки`);
   const started = Date.now();
   const helper = spawn('python', [path.join(__dirname, 'window_helper.py'), visible ? 'visible' : 'hidden', program,
     '--config', config, '--dicts', dicts, ...(visible ? ['--accept-injected'] : ['--no-mutex'])], {
@@ -57,14 +64,18 @@ const measure = (pid, main) => JSON.parse(execFileSync('powershell', ['-NoProfil
   const next = async () => (await lines.next()).value;
   const pid = await next();
   const ask = async text => { helper.stdin.write(text + '\n'); return next(); };
+  /** Снимок экрана, чтобы разобраться со сбоем на чужой машине. */
+  const screen = name => visible && shots && ask(`screen ${path.join(path.resolve(shots), `${name}.png`)}`);
   const shown = async () => { const a = await ask('window'); return a.includes('видно') && a; };
   const gone = async () => await ask('window') === 'нет';
 
   const [where] = await until(shown, 20000);
   check('окно открылось само при обычном запуске', where, `${where}, ${Date.now() - started} мс от запуска`);
+  check('окно целиком на экране, над панелью задач', where?.endsWith('целиком'));
 
   const connect = async () => {
-    const [browser] = await until(() => chromium.connectOverCDP(`http://127.0.0.1:${port}`).catch(() => null));
+    const [browser] = await until(() => chromium.connectOverCDP(`http://127.0.0.1:${port}`).catch(() => null), 30000);
+    if (!browser) { await screen('no-page'); throw new Error('страница окна не отвечает'); }
     const [page] = await until(() => browser.contexts()[0]?.pages()[0]);
     // Иначе Playwright подменяет тему системы на светлую.
     await page.emulateMedia({ colorScheme: null, reducedMotion: null });
@@ -95,8 +106,9 @@ const measure = (pid, main) => JSON.parse(execFileSync('powershell', ['-NoProfil
   await page.click('#apps-known summary >> nth=5'); await page.click('[data-key="cmd.exe"] [data-value=off]');
   check('режим программы записан', (await until(() => saved().excluded_processes?.includes('cmd.exe')))[0]);
   await page.click('#choose-app');
-  const picked = await ask('dialog C:\\Windows\\System32\\charmap.exe');
-  check('программа выбрана файлом', (await until(() => saved().excluded_processes?.includes('charmap.exe')))[0], `окно выбора: ${picked}`);
+  const picked = await ask('dialog C:\\Windows\\regedit.exe');
+  check('программа выбрана файлом', (await until(() => saved().excluded_processes?.includes('regedit.exe')))[0], `окно выбора: ${picked}`);
+  if (failed.length) await screen('failed');
   await page.click('[data-go=overview]'); await page.click('#power');
   check('выключено', (await until(() => saved().enabled === false))[0] && await text('#state-title') === 'Выключено');
   await page.click('#power');
@@ -123,6 +135,7 @@ const measure = (pid, main) => JSON.parse(execFileSync('powershell', ['-NoProfil
     await ask(`click ${await point('#try')}`);
     await ask('type en ghbdtn rfr ltkf ');
     check('забытая раскладка исправлена', await typed('привет как дела '), await field());
+    await screen('desktop');
 
     await page.click('[data-go=general]');
     await page.click('#autostart');
@@ -135,9 +148,9 @@ const measure = (pid, main) => JSON.parse(execFileSync('powershell', ['-NoProfil
 
   // Движок Edge при запуске сам проверяет учётную запись Windows, как в любой другой
   // программе с ним; ключами это не отключается. Отвечаем за свои процессы.
-  const { window, main, net } = measure((await ask('window')).split(' ')[0], pid);
-  check('программа и окно в сеть не ходят', !net.some(line => line.startsWith('smart_keys')),
-    `движок Edge: ${net.join(', ') || 'тоже нет'}; память: программа ${main} МБ, открытое окно ${window} МБ`);
+  const { window, main, net: outside } = measure((await ask('window')).split(' ')[0], pid);
+  check('программа и окно в сеть не ходят', !outside.some(line => line.startsWith('smart_keys')),
+    `движок Edge: ${outside.join(', ') || 'тоже нет'}; память: программа ${main} МБ, открытое окно ${window} МБ`);
 
   // Закрыть и открыть снова.
   const reopen = async (name, how) => {
@@ -169,6 +182,6 @@ const measure = (pid, main) => JSON.parse(execFileSync('powershell', ['-NoProfil
   check('журнала сбоев нет', !fs.existsSync(path.join(own, 'smart_keys_crash.log')));
   helper.stdin.end();
   fs.rmSync(own, { recursive: true, force: true });
-  console.log(bad ? `НЕ ПРОШЛО: ${bad}` : 'ВСЁ ПРОШЛО');
-  process.exit(bad ? 1 : 0);
-})().catch(e => { console.error(e); process.exit(2); });
+  console.log(failed.length ? `НЕ ПРОШЛО: ${failed.length}` : 'ВСЁ ПРОШЛО');
+  process.exit(failed.length ? 1 : 0);
+})().catch(e => { console.error(e.message); process.exit(2); });

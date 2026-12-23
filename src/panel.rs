@@ -227,8 +227,9 @@ pub fn state(engine: &TypingEngine, extras: &Extras) -> String {
         .recent
         .iter()
         .map(|r| {
+            let (typed, fixed) = without_marks(&r.typed, &r.fixed);
             json!({
-                "typed": r.typed, "fixed": r.fixed, "word": r.word, "app": r.app,
+                "typed": typed, "fixed": fixed, "word": r.word, "app": r.app,
                 "kind": format!("{:?}", r.kind).to_lowercase(),
                 "ago": r.at.elapsed().as_secs(), "undone": r.undone,
                 "kept": c.user_words_set().contains(&r.word),
@@ -273,6 +274,19 @@ pub fn state(engine: &TypingEngine, extras: &Extras) -> String {
         },
     })
     .to_string()
+}
+
+/// Знаки по краям, которых исправление не касалось, на экране лишние: «првиет,» → «првиет».
+/// А вот «,eltn» остаётся целиком: там запятая — это буква «б».
+fn without_marks<'a>(mut typed: &'a str, mut fixed: &'a str) -> (&'a str, &'a str) {
+    let mark = |a: Option<char>, b: Option<char>| a.filter(|c| a == b && !c.is_alphanumeric());
+    while let Some(c) = mark(typed.chars().next_back(), fixed.chars().next_back()) {
+        (typed, fixed) = (typed.strip_suffix(c).unwrap_or(typed), fixed.strip_suffix(c).unwrap_or(fixed));
+    }
+    while let Some(c) = mark(typed.chars().next(), fixed.chars().next()) {
+        (typed, fixed) = (typed.strip_prefix(c).unwrap_or(typed), fixed.strip_prefix(c).unwrap_or(fixed));
+    }
+    (typed, fixed)
 }
 
 #[cfg(test)]
@@ -378,6 +392,15 @@ mod tests {
             typed(&mut e, "сеглдня ", "notepad.exe");
         }
         assert_eq!(e.recent.len(), 30);
+    }
+
+    #[test]
+    fn untouched_marks_are_not_shown() {
+        assert_eq!(without_marks("(првиет),", "(привет),"), ("првиет", "привет"));
+        assert_eq!(without_marks("ghbdtn!", "привет!"), ("ghbdtn", "привет"));
+        assert_eq!(without_marks(",eltn", "будет"), (",eltn", "будет"));
+        assert_eq!(without_marks("чтото", "что-то"), ("чтото", "что-то"));
+        assert_eq!(without_marks("...", "..."), ("", ""));
     }
 
     #[test]

@@ -6,16 +6,19 @@ hidden — на отдельном невидимом рабочем столе:
 попадают, поэтому проверка не мешает человеку. visible — на обычном: только там
 работают настоящие клавиши, это для пустой машины.
 Первая строка ответа — номер процесса. Дальше на каждую строку ввода одна строка:
-  window             номер процесса, видно ли окно настроек, размер и место
+  window             номер процесса, видно ли окно настроек, размер и место, не ушло ли
+                     под панель задач или за край экрана
   close              закрыть окно настроек крестиком
   left               щёлкнуть иконку в трее левой кнопкой
   dialog <путь>      выбрать этот файл в открытом окне выбора программы
   click <x> <y>      щёлкнуть настоящей мышью в этой точке окна настроек
   type ru|en <текст> набрать текст в окне настроек настоящими клавишами
+  screen <файл.png>  снимок всего экрана
   end                завершить основную программу
 """
 import ctypes as c
 import ctypes.wintypes as w
+import os
 import subprocess
 import sys
 import threading
@@ -40,7 +43,17 @@ class GUITHREADINFO(c.Structure):
     _fields_ = [("cb", w.DWORD), ("flags", w.DWORD)] + [(n, w.HWND) for n in "active focus capture menu size caret".split()] + [("rect", w.RECT)]
 
 
+class JOBLIMITS(c.Structure):
+    _fields_ = [("times", c.c_int64 * 2), ("flags", w.DWORD), ("rest", c.c_size_t * 15)]
+
+
+class MONITORINFO(c.Structure):
+    _fields_ = [("cb", w.DWORD), ("whole", w.RECT), ("free", w.RECT), ("flags", w.DWORD)]
+
+
 for lib, name, res, args in [
+    (user, "MonitorFromWindow", w.HANDLE, [w.HWND, w.DWORD]),
+    (user, "GetMonitorInfoW", w.BOOL, [w.HANDLE, c.POINTER(MONITORINFO)]),
     (user, "CreateDesktopW", w.HANDLE, [w.LPCWSTR, c.c_void_p, c.c_void_p, w.DWORD, w.DWORD, c.c_void_p]),
     (user, "SetThreadDesktop", w.BOOL, [w.HANDLE]),
     (user, "PostMessageW", w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
@@ -56,7 +69,10 @@ for lib, name, res, args in [
     (user, "IsWindowVisible", w.BOOL, [w.HWND]),
     (user, "LoadKeyboardLayoutW", w.HANDLE, [w.LPCWSTR, w.UINT]),
     (kernel, "CreateProcessW", w.BOOL, [w.LPCWSTR, w.LPWSTR, c.c_void_p, c.c_void_p, w.BOOL, w.DWORD, c.c_void_p, w.LPCWSTR, c.c_void_p, c.c_void_p]),
-    (kernel, "WaitForSingleObject", w.DWORD, [w.HANDLE, w.DWORD]),
+    (kernel, "CreateJobObjectW", w.HANDLE, [c.c_void_p, w.LPCWSTR]),
+    (kernel, "SetInformationJobObject", w.BOOL, [w.HANDLE, c.c_int, c.c_void_p, w.DWORD]),
+    (kernel, "AssignProcessToJobObject", w.BOOL, [w.HANDLE, w.HANDLE]),
+    (kernel, "ResumeThread", w.DWORD, [w.HANDLE]),
     (kernel, "TerminateProcess", w.BOOL, [w.HANDLE, w.UINT]),
     (kernel, "OpenProcess", w.HANDLE, [w.DWORD, w.BOOL, w.DWORD]),
     (kernel, "CloseHandle", w.BOOL, [w.HANDLE]),
@@ -102,10 +118,13 @@ def window():
     hwnd = panel()
     if not hwnd:
         return "нет"
-    r = w.RECT()
+    r, screen = w.RECT(), MONITORINFO(cb=c.sizeof(MONITORINFO))
     user.GetWindowRect(hwnd, c.byref(r))
+    user.GetMonitorInfoW(user.MonitorFromWindow(hwnd, 2), c.byref(screen))
+    free = screen.free
+    fits = r.left >= free.left and r.top >= free.top and r.right <= free.right and r.bottom <= free.bottom
     seen = "видно" if user.IsWindowVisible(hwnd) else "скрыто"
-    return f"{owner(hwnd)} {seen} {r.right - r.left}x{r.bottom - r.top}+{r.left}+{r.top}"
+    return f"{owner(hwnd)} {seen} {r.right - r.left}x{r.bottom - r.top}+{r.left}+{r.top} {'целиком' if fits else 'не влезло'}"
 
 
 def close():
@@ -159,6 +178,25 @@ def type_text(lang, text):
     return True
 
 
+def tie(process):
+    """Программа не переживёт этот скрипт, даже если его самого закроют силой."""
+    job = kernel.CreateJobObjectW(None, None)
+    limits = JOBLIMITS(flags=0x2000)
+    if not (kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits))
+            and kernel.AssignProcessToJobObject(job, process)):
+        kernel.TerminateProcess(process, 1)
+        sys.exit("программа не привязалась к проверке")
+
+
+def screen(path):
+    return subprocess.run(["powershell", "-NoProfile", "-Command", f'''
+        Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+        $all = [Windows.Forms.SystemInformation]::VirtualScreen
+        $image = New-Object Drawing.Bitmap $all.Width, $all.Height
+        [Drawing.Graphics]::FromImage($image).CopyFromScreen($all.Location, [Drawing.Point]::Empty, $all.Size)
+        $image.Save('{path}')''']).returncode == 0
+
+
 def main():
     hidden, command = sys.argv[1] == "hidden", sys.argv[2:]
     si, pi = STARTUPINFO(), PROCESS()
@@ -169,24 +207,24 @@ def main():
             sys.exit(f"рабочий стол не создан: {c.get_last_error()}")
         si.desktop = "WinSta0\\SmartKeysTest"
     line = c.create_unicode_buffer(subprocess.list2cmdline(command))
-    if not kernel.CreateProcessW(None, line, None, None, False, 0, None, None, c.byref(si), c.byref(pi)):
+    if not kernel.CreateProcessW(None, line, None, None, False, 4, None, None, c.byref(si), c.byref(pi)):
         sys.exit(f"не запустилось: {c.get_last_error()}")
+    tie(pi.process)
+    kernel.ResumeThread(pi.thread)
     print(pi.pid, flush=True)
 
     def end():
         return bool(kernel.TerminateProcess(pi.process, 1))
-    watchdog = threading.Timer(120, end)
+    watchdog = threading.Timer(120, os._exit, [1])
     watchdog.daemon = True
     watchdog.start()
     # Команда и сколько у неё слов: последнее может быть с пробелами.
     commands = {"window": (window, 0), "close": (close, 0), "left": (left, 0), "dialog": (dialog, 1),
-                "click": (click, 2), "type": (type_text, 2), "end": (end, 0)}
+                "click": (click, 2), "type": (type_text, 2), "screen": (screen, 1), "end": (end, 0)}
     for text in sys.stdin:
         name, *rest = text.rstrip("\n").split(" ", 1)
         run, count = commands[name]
         print(run(*(rest[0].split(" ", count - 1) if rest else [])), flush=True)
-    end()
-    kernel.WaitForSingleObject(pi.process, 3000)
 
 
 if __name__ == "__main__":

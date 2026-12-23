@@ -16,6 +16,7 @@ use serde_json::Value;
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::monitor::MonitorHandle;
 use tao::window::{Icon, Theme, Window, WindowBuilder};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
@@ -23,7 +24,7 @@ use smart_keys::panel_page::{apps_message, chosen_message, page};
 use smart_keys::{icon, system};
 
 const SIZE: LogicalSize<f64> = LogicalSize::new(980.0, 700.0);
-const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(780.0, 560.0);
+const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(780.0, 480.0);
 /// Окно появляется, когда страница нарисована: без белой вспышки. Но если она молчит,
 /// через столько покажем как есть.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -168,7 +169,7 @@ fn background(theme: Theme) -> (u8, u8, u8, u8) {
     if theme == Theme::Dark { (0x19, 0x1c, 0x1a, 255) } else { (0xf1, 0xf3, 0xef, 255) }
 }
 
-/// Ставит окно посередине того экрана, где сейчас мышь.
+/// Ставит окно посередине того экрана, где сейчас мышь, целиком над панелью задач.
 fn centre(window: &Window) {
     let monitor = window
         .cursor_position()
@@ -176,17 +177,40 @@ fn centre(window: &Window) {
         .and_then(|at| window.monitor_from_point(at.x, at.y))
         .or_else(|| window.primary_monitor());
     let Some(monitor) = monitor else { return };
-    let (screen, at) = (monitor.size(), monitor.position());
+    let (at, free) = free_area(&monitor);
+    let (outer, inner) = (window.outer_size(), window.inner_size());
     let wanted: PhysicalSize<u32> = SIZE.to_physical(monitor.scale_factor());
-    let fit = |wanted: u32, screen: u32| wanted.min(screen * 9 / 10);
-    let size = PhysicalSize::new(fit(wanted.width, screen.width), fit(wanted.height, screen.height));
-    let half = |screen: u32, own: u32| (screen - own) as i32 / 2;
-    window.set_outer_position(PhysicalPosition::new(
-        at.x + half(screen.width, size.width),
-        // Чуть выше середины: снизу место занимает панель задач.
-        at.y + half(screen.height, size.height) * 9 / 10,
-    ));
-    window.set_inner_size(size);
+    // Место по одной оси: где встанет окно и сколько в нём останется без рамки.
+    let place = |at: i32, free: u32, frame: u32, wanted: u32| {
+        let size = wanted.min(free.saturating_sub(frame));
+        (at + (free.saturating_sub(size + frame) / 2) as i32, size)
+    };
+    let (x, width) = place(at.x, free.width, outer.width.saturating_sub(inner.width), wanted.width);
+    let (y, height) = place(at.y, free.height, outer.height.saturating_sub(inner.height), wanted.height);
+    window.set_outer_position(PhysicalPosition::new(x, y));
+    window.set_inner_size(PhysicalSize::new(width, height));
+}
+
+/// Часть экрана, не занятая панелью задач: её начало и размер.
+#[cfg(windows)]
+fn free_area(monitor: &MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    use tao::platform::windows::MonitorHandleExtWindows;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(monitor.hmonitor() as _, &mut info) } == 0 {
+        return (monitor.position(), monitor.size());
+    }
+    let free = info.rcWork;
+    (
+        PhysicalPosition::new(free.left, free.top),
+        PhysicalSize::new((free.right - free.left) as u32, (free.bottom - free.top) as u32),
+    )
+}
+
+#[cfg(not(windows))]
+fn free_area(monitor: &MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    (monitor.position(), monitor.size())
 }
 
 fn open_page(
