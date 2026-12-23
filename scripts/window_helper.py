@@ -99,8 +99,8 @@ def program(pid):
     return name.value.rsplit("\\", 1)[-1].lower()
 
 
-def panel(what=lambda title, cls: title == "SmartKeys"):
-    """Окно программы smart_keys_settings, у которого подходят заголовок и класс."""
+def panels(what):
+    """Окна программы smart_keys_settings, у которых подходят заголовок и класс."""
     found = []
 
     def look(hwnd, _):
@@ -111,7 +111,11 @@ def panel(what=lambda title, cls: title == "SmartKeys"):
             found.append(hwnd)
         return True
     user.EnumWindows(EachWindow(look), 0)
-    return found[0] if found else None
+    return found
+
+
+def panel():
+    return next(iter(panels(lambda title, cls: title == "SmartKeys")), None)
 
 
 def window():
@@ -138,19 +142,26 @@ def left():
 
 
 def dialog(path):
-    for _ in range(100):
+    asked = 0
+    for _ in range(150):
         time.sleep(0.1)
-        hwnd = panel(lambda _, cls: cls == "#32770")
-        # Поле имени файла: список, внутри него список попроще, внутри строка ввода.
-        box = hwnd and user.GetDlgItem(hwnd, 1148)
-        if not box:
-            continue
-        for cls in ("ComboBox", "Edit"):
-            box = user.FindWindowExW(box, None, cls, None) or box
-        time.sleep(0.3)
-        user.SendMessageW(box, WM_SETTEXT, 0, c.create_unicode_buffer(path))
-        user.PostMessageW(hwnd, WM_COMMAND, 1, 0)
-        return True
+        found = panels(lambda _, cls: cls == "#32770")
+        if asked and not found:
+            return True
+        main = [hwnd for hwnd in found if user.GetDlgItem(hwnd, 1148)]
+        if main and len(found) > 1:
+            # Пока окно открывает свою папку, путь оно понимает неверно и жалуется.
+            user.PostMessageW(next(hwnd for hwnd in found if hwnd not in main), WM_CLOSE, 0, 0)
+            asked = 0
+        elif main and time.monotonic() > asked + 3:
+            # Поле имени файла: список, внутри него список попроще, внутри строка ввода.
+            box = user.GetDlgItem(main[0], 1148)
+            for cls in ("ComboBox", "Edit"):
+                box = user.FindWindowExW(box, None, cls, None) or box
+            time.sleep(0.3)
+            user.SendMessageW(box, WM_SETTEXT, 0, c.create_unicode_buffer(path))
+            user.PostMessageW(main[0], WM_COMMAND, 1, 0)
+            asked = time.monotonic()
     return False
 
 
