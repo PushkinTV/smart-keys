@@ -1,12 +1,248 @@
-#![windows_subsystem = "windows"]
-use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoop}, window::WindowBuilder};
-use wry::WebViewBuilder;
-fn main() {
-    let event_loop = EventLoop::new();
-    let window = WindowBuilder::new().with_title("SmartKeys").build(&event_loop).unwrap();
-    let _webview = WebViewBuilder::new().with_html("<h1>Привет</h1>").build(&window).unwrap();
+//! Окно настроек. Открывает его основная программа с ключом `--panel` и говорит с ним
+//! строками JSON через ввод и вывод (см. `panel.rs`). Команды страницы окно передаёт ей
+//! как есть, а само отвечает только за то, что от движка не зависит: список открытых
+//! программ, выбор файла, ссылки.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::error::Error;
+use std::io::{stdin, stdout, BufRead, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::Value;
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Icon, Theme, Window, WindowBuilder};
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
+
+use smart_keys::panel_page::{apps_message, chosen_message, page};
+use smart_keys::{icon, system};
+
+const SIZE: LogicalSize<f64> = LogicalSize::new(980.0, 700.0);
+const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(780.0, 560.0);
+/// Окно появляется, когда страница нарисована: без белой вспышки. Но если она молчит,
+/// через столько покажем как есть.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+enum Message {
+    /// Строка от основной программы.
+    FromProgram(String),
+    /// Основная программа закрылась, окну без неё делать нечего.
+    ProgramGone,
+    FromPage(String),
+    ToPage(String),
+    ShowAnyway,
+}
+
+fn main() -> ExitCode {
+    if !std::env::args().any(|a| a == "--panel") {
+        // Окно запустили само по себе. Открыть его — дело основной программы.
+        let Ok(own) = std::env::current_exe() else { return ExitCode::FAILURE };
+        let program = own.with_file_name(format!("smart_keys{}", std::env::consts::EXE_SUFFIX));
+        return if Command::new(program).spawn().is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
+    let to_loop = event_loop.create_proxy();
+    let window = WindowBuilder::new()
+        .with_title("SmartKeys")
+        .with_inner_size(SIZE)
+        .with_min_inner_size(MIN_SIZE)
+        .with_window_icon(Icon::from_rgba(icon::app(64), 64, 64).ok())
+        .with_visible(false)
+        .build(&event_loop)?;
+    window.set_background_color(Some(background(window.theme())));
+    centre(&window);
+
+    let mut context = WebContext::new(data_folder());
+    let webview = open_page(&window, &mut context, to_loop.clone())?;
+    listen_to_program(to_loop.clone());
+    later(to_loop.clone(), || {
+        thread::sleep(PATIENCE);
+        Message::ShowAnyway
+    });
+
+    let mut config = PathBuf::new();
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
-        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event { *flow = ControlFlow::Exit }
+        match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. }
+            | Event::UserEvent(Message::ProgramGone) => *flow = ControlFlow::Exit,
+            Event::WindowEvent { event: WindowEvent::ThemeChanged(theme), .. } => {
+                window.set_background_color(Some(background(theme)));
+                let _ = webview.set_background_color(background(theme));
+            }
+            Event::UserEvent(Message::ShowAnyway) if !window.is_visible() => show(&window, &webview),
+            Event::UserEvent(Message::ToPage(line)) => give(&webview, &line),
+            Event::UserEvent(Message::FromProgram(line)) => {
+                let message: Value = serde_json::from_str(&line).unwrap_or_default();
+                match message["type"].as_str() {
+                    Some("show") => show(&window, &webview),
+                    Some(_) => {
+                        config = message["config"].as_str().unwrap_or_default().into();
+                        give(&webview, &line);
+                    }
+                    None => {}
+                }
+            }
+            Event::UserEvent(Message::FromPage(text)) => {
+                let message: Value = serde_json::from_str(&text).unwrap_or_default();
+                if message["cmd"].is_string() {
+                    let mut out = stdout().lock();
+                    if writeln!(out, "{message}").and_then(|()| out.flush()).is_err() {
+                        *flow = ControlFlow::Exit;
+                    }
+                    return;
+                }
+                match message["host"].as_str() {
+                    Some("ready") => show(&window, &webview),
+                    Some("apps") => {
+                        let known = strings(&message["known"]);
+                        later(to_loop.clone(), move || Message::ToPage(apps_message(&known)));
+                    }
+                    Some("choose") => {
+                        if let Some(app) = system::choose_app_file().and_then(|f| system::app_from_file(&f)) {
+                            give(&webview, &chosen_message(&app));
+                        }
+                    }
+                    Some("link") => {
+                        system::open_link(message["url"].as_str().unwrap_or_default());
+                    }
+                    Some("folder") => {
+                        system::show_in_folder(&config);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    })
+}
+
+fn strings(list: &Value) -> Vec<String> {
+    list.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+}
+
+/// Делает долгое дело в стороне: окно в это время должно откликаться.
+fn later(to_loop: EventLoopProxy<Message>, work: impl FnOnce() -> Message + Send + 'static) {
+    thread::spawn(move || {
+        let _ = to_loop.send_event(work());
     });
+}
+
+fn listen_to_program(to_loop: EventLoopProxy<Message>) {
+    thread::spawn(move || {
+        for line in stdin().lock().lines().map_while(Result::ok) {
+            if to_loop.send_event(Message::FromProgram(line)).is_err() {
+                return;
+            }
+        }
+        let _ = to_loop.send_event(Message::ProgramGone);
+    });
+}
+
+/// Передаёт странице сообщение. JSON — это готовое выражение на её языке.
+fn give(webview: &WebView, json: &str) {
+    let _ = webview.evaluate_script(&format!("receive({json})"));
+}
+
+fn show(window: &Window, webview: &WebView) {
+    window.set_minimized(false);
+    window.set_visible(true);
+    window.set_focus();
+    let _ = webview.focus();
+}
+
+/// Цвет страницы: виден, пока она не нарисована и когда окно растягивают.
+fn background(theme: Theme) -> (u8, u8, u8, u8) {
+    if theme == Theme::Dark { (0x19, 0x1c, 0x1a, 255) } else { (0xf1, 0xf3, 0xef, 255) }
+}
+
+/// Ставит окно посередине того экрана, где сейчас мышь.
+fn centre(window: &Window) {
+    let monitor = window
+        .cursor_position()
+        .ok()
+        .and_then(|at| window.monitor_from_point(at.x, at.y))
+        .or_else(|| window.primary_monitor());
+    let Some(monitor) = monitor else { return };
+    let (screen, at) = (monitor.size(), monitor.position());
+    let wanted: PhysicalSize<u32> = SIZE.to_physical(monitor.scale_factor());
+    let fit = |wanted: u32, screen: u32| wanted.min(screen * 9 / 10);
+    let size = PhysicalSize::new(fit(wanted.width, screen.width), fit(wanted.height, screen.height));
+    let half = |screen: u32, own: u32| (screen - own) as i32 / 2;
+    window.set_outer_position(PhysicalPosition::new(
+        at.x + half(screen.width, size.width),
+        // Чуть выше середины: снизу место занимает панель задач.
+        at.y + half(screen.height, size.height) * 9 / 10,
+    ));
+    window.set_inner_size(size);
+}
+
+fn open_page(
+    window: &Window,
+    context: &mut WebContext,
+    to_loop: EventLoopProxy<Message>,
+) -> wry::Result<WebView> {
+    let builder = WebViewBuilder::new_with_web_context(context)
+        .with_html(page())
+        .with_background_color(background(window.theme()))
+        .with_incognito(true)
+        .with_clipboard(true)
+        .with_general_autofill_enabled(false)
+        .with_ipc_handler(move |request| {
+            let _ = to_loop.send_event(Message::FromPage(request.into_body()));
+        })
+        // Странице некуда уходить: всё, что ей нужно, уже внутри.
+        .with_navigation_handler(|url| url.starts_with("data:") || url.starts_with("about:"))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_download_started_handler(|_, _| false);
+    attach(builder, window)
+}
+
+#[cfg(windows)]
+fn attach(builder: WebViewBuilder, window: &Window) -> wry::Result<WebView> {
+    use wry::WebViewBuilderExtWindows;
+    builder
+        .with_browser_accelerator_keys(false)
+        // Первая строка — то, что библиотека передаёт сама. Без видеокарты окно занимает
+        // вдвое меньше памяти и не зависит от её драйвера. Остальное — чтобы движок
+        // браузера не ходил в сеть по своим делам.
+        .with_additional_browser_args(concat!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu",
+            " --disable-background-networking --disable-component-update --disable-sync",
+            " --disable-domain-reliability --no-pings",
+            " --host-resolver-rules=\"MAP * ~NOTFOUND\"",
+        ))
+        .build(window)
+}
+
+#[cfg(target_os = "macos")]
+fn attach(builder: WebViewBuilder, window: &Window) -> wry::Result<WebView> {
+    builder.build(window)
+}
+
+#[cfg(target_os = "linux")]
+fn attach(builder: WebViewBuilder, window: &Window) -> wry::Result<WebView> {
+    use tao::platform::unix::WindowExtUnix;
+    use wry::WebViewBuilderExtUnix;
+    let frame = window.default_vbox().ok_or(wry::Error::MessageSender)?;
+    builder.build_gtk(frame)
+}
+
+/// Где движок браузера держит своё служебное. Личного там нет: окно открывается как
+/// приватное.
+fn data_folder() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("SmartKeys").join("WebView2"))
 }

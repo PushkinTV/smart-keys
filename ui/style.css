@@ -1,0 +1,389 @@
+/* Вид окна настроек. Одна мысль на всё окно: каждая кнопка — клавиша, у неё есть
+   нижняя грань, и при нажатии она уходит вниз. */
+
+@font-face {
+  font-family: Onest;
+  src: url(data:font/woff2;base64,{FONT}) format("woff2");
+  font-weight: 400 700;
+}
+
+:root {
+  color-scheme: light dark;
+  --back: #f1f3ef;
+  --side: #e7ebe4;
+  --card: #fcfdfb;
+  --ink: #1a1f1b;
+  --soft: #58625b;
+  --line: #dbe0d7;
+  --sunk: #e3e8df;
+  --key: #ffffff;
+  --edge: #c5cdc1;
+  --go: #137a39;
+  --go-fill: #16a34a;
+  --go-edge: #0f7a37;
+  --miss: #bb3a1e;
+  --focus: #1d6fd8;
+  --mat: #17603c;
+  --mat-line: #2b7a53;
+  --mat-ink: #f3f8f2;
+  --mat-soft: #bfdccb;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --back: #191c1a;
+    --side: #131614;
+    --card: #212522;
+    --ink: #e9ede8;
+    --soft: #9ca69f;
+    --line: #2f3530;
+    --sunk: #151816;
+    --key: #353b36;
+    --edge: #0c0f0d;
+    --go: #55d186;
+    --go-fill: #1f9d50;
+    --go-edge: #0e4f27;
+    --miss: #ff9179;
+    --focus: #7db4ff;
+    --mat: #165539;
+    --mat-line: #266c4b;
+  }
+}
+
+/* Программа не работает — коврик серый в обеих темах. */
+.mat.off {
+  --mat: #535d57;
+  --mat-line: #69736d;
+  --mat-soft: #d0d7d2;
+}
+
+* { box-sizing: border-box; margin: 0; }
+
+html, body { height: 100%; }
+
+body {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  background: var(--back);
+  color: var(--ink);
+  font: 400 14px/1.5 Onest, "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+button, input { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; text-align: inherit; }
+input { user-select: text; -webkit-user-select: text; }
+svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.sprite { position: absolute; width: 0; height: 0; }
+[hidden] { display: none !important; }
+
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+h1 { font-size: 24px; line-height: 1.25; font-weight: 600; letter-spacing: -.01em; }
+h2 { font-size: 15px; line-height: 1.4; font-weight: 600; }
+b { font-weight: 600; }
+
+/* ── Разделы слева ─────────────────────────────────────────────── */
+
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 18px 12px 14px;
+  background: var(--side);
+}
+
+.brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 18px; font-size: 16px; font-weight: 600; }
+.brand svg { width: 32px; height: 32px; stroke: none; }
+
+.side button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 9px;
+  color: var(--soft);
+  font-weight: 500;
+}
+.side button:hover { color: var(--ink); }
+.side button[aria-current] { background: var(--card); color: var(--ink); box-shadow: 0 1px 0 var(--edge); }
+.side button[aria-current] svg { color: var(--go); }
+
+.side-state { display: flex; align-items: center; gap: 8px; margin-top: auto; padding: 0 10px; color: var(--soft); font-size: 13px; }
+.side-state i { width: 8px; height: 8px; border-radius: 50%; background: var(--soft); flex: none; }
+.side-state.on i { background: var(--go-fill); }
+
+/* ── Страница ──────────────────────────────────────────────────── */
+
+main {
+  overflow: hidden auto;
+  padding: 24px 28px 36px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+  scrollbar-gutter: stable;
+}
+main > * { max-width: 760px; margin-inline: auto; }
+
+.page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 18px; }
+.page-head p { margin-top: 4px; color: var(--soft); max-width: 60ch; }
+
+.head { display: flex; align-items: baseline; gap: 12px; margin: 26px 2px 8px; }
+.head > p { color: var(--soft); font-size: 13px; }
+.head .link { margin-left: auto; }
+.lead { margin: -4px 2px 12px; color: var(--soft); max-width: 68ch; }
+.fine { margin: 10px 2px 0; color: var(--soft); font-size: 13px; }
+
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+.card + .card { margin-top: 14px; }
+
+.link { color: var(--go); font-weight: 500; font-size: 13px; border-radius: 4px; }
+.link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+.btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 9px;
+  background: var(--key);
+  box-shadow: inset 0 0 0 1px var(--line), 0 2px 0 var(--edge);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn:hover { filter: brightness(1.03); }
+.btn:active { transform: translateY(2px); box-shadow: inset 0 0 0 1px var(--line); }
+.btn.go { background: var(--go-fill); color: #fff; box-shadow: 0 2px 0 var(--go-edge); }
+.btn.go:active { box-shadow: none; }
+.btn.stop { color: var(--miss); }
+
+.icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--soft); }
+.icon:hover { background: var(--sunk); color: var(--ink); }
+.icon svg { width: 18px; height: 18px; }
+
+/* ── Переключатели ─────────────────────────────────────────────── */
+
+.switch { --h: 26px; flex: none; width: calc(var(--h) * 1.7); height: var(--h); padding: 3px; border-radius: 9px; background: var(--sunk); box-shadow: inset 0 0 0 1px var(--line); transition: background .15s; }
+.switch i {
+  display: block;
+  width: calc(var(--h) - 6px);
+  height: calc(var(--h) - 8px);
+  border-radius: 6px;
+  background: var(--key);
+  box-shadow: inset 0 0 0 1px var(--line), 0 2px 0 var(--edge);
+  transition: transform .15s;
+}
+.switch[aria-checked=true] { background: var(--go-fill); box-shadow: none; }
+.switch[aria-checked=true] i { transform: translateX(calc(var(--h) * .7)); background: #fff; box-shadow: 0 2px 0 var(--go-edge); }
+.switch.big { --h: 38px; border-radius: 13px; }
+.switch.big i { border-radius: 9px; }
+
+.seg { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--sunk); }
+.seg button { height: 26px; padding: 0 11px 2px; border-radius: 7px; color: var(--soft); font-size: 13px; font-weight: 500; white-space: nowrap; }
+.seg button:hover { color: var(--ink); }
+.seg button[aria-checked=true] { background: var(--key); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line), 0 2px 0 var(--edge); }
+.seg button[aria-checked=true][data-value=full] { color: var(--go); }
+.seg button[aria-checked=true][data-value=off] { color: var(--miss); }
+
+.stepper { display: inline-flex; align-items: center; gap: 4px; }
+.stepper output { min-width: 28px; text-align: center; font-weight: 600; font-feature-settings: "tnum"; }
+.stepper .btn { width: 32px; height: 30px; padding: 0; text-align: center; font-size: 16px; line-height: 1; }
+.stepper .btn:disabled { color: var(--edge); }
+
+/* ── Обзор: клавиатура на коврике ──────────────────────────────── */
+
+.mat {
+  padding: 22px 24px 18px;
+  border-radius: 18px;
+  background: var(--mat);
+  color: var(--mat-ink);
+  transition: background .25s;
+}
+.mat header { display: flex; align-items: center; gap: 8px; }
+.mat header h1 { margin-right: auto; }
+.mat header .switch { margin-left: 8px; }
+.mat p { color: var(--mat-soft); }
+.mat .switch { background: rgb(0 0 0 / .28); box-shadow: none; }
+.mat .switch i { background: #f7f9f5; box-shadow: 0 3px 0 #b9c1b6; }
+.mat .switch[aria-checked=true] { background: #37c871; }
+.mat .switch[aria-checked=true] i { box-shadow: 0 3px 0 #c9d2c6; }
+.mat :focus-visible { outline-color: #fff; }
+
+.demo { display: grid; gap: 12px; margin: 22px 0 20px; min-height: 104px; align-content: center; }
+.keys { --k: 46px; display: flex; flex-wrap: wrap; gap: calc(var(--k) * .13); }
+.keys kbd, .combo kbd {
+  display: grid;
+  place-items: center;
+  border-radius: calc(var(--k) * .2);
+  background: #f7f9f5;
+  color: #1b211d;
+  font-family: inherit;
+}
+.keys kbd {
+  width: var(--k);
+  height: var(--k);
+  padding-bottom: calc(var(--k) * .06);
+  box-shadow: inset 0 calc(var(--k) * -.09) 0 #c9d1c5;
+  font-size: calc(var(--k) * .42);
+  font-weight: 500;
+}
+.keys kbd.space { width: calc(var(--k) * 2.6); }
+.keys .miss { background: #ffab97; box-shadow: inset 0 calc(var(--k) * -.09) 0 #d9705a; color: #4b150a; }
+.keys .hit { background: #a4ecc0; box-shadow: inset 0 calc(var(--k) * -.09) 0 #56b17d; color: #08361d; }
+/* Буквы не хватало или она была лишней: в этой строке на её месте пусто. */
+.keys .hole { background: none; box-shadow: inset 0 0 0 1.5px rgb(255 255 255 / .3); }
+#keys-typed { opacity: .82; }
+.undone #keys-typed { opacity: 1; }
+.undone #keys-fixed { opacity: .35; }
+
+.mat footer { display: flex; align-items: center; justify-content: space-between; gap: 20px; min-height: 30px; }
+.mat footer p { font-size: 13px; }
+.mat-btn { flex: none; height: 30px; padding: 0 12px; border-radius: 8px; background: var(--mat-line); color: var(--mat-ink); font-size: 13px; font-weight: 500; box-shadow: 0 2px 0 rgb(0 0 0 / .22); }
+.mat-btn:hover { filter: brightness(1.1); }
+.mat-btn:active { transform: translateY(2px); box-shadow: none; }
+
+/* Новое исправление: клавиши нажимаются по очереди, как при наборе. */
+@media (prefers-reduced-motion: no-preference) {
+  .keys.play kbd { animation: tap .22s both; animation-delay: calc(var(--i) * 28ms); }
+  @keyframes tap {
+    from { transform: translateY(-6px); opacity: 0; }
+    60% { transform: translateY(2px); opacity: 1; }
+  }
+}
+
+.try { margin-top: 14px; padding: 14px 18px 14px; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 16px; }
+.try label { font-weight: 600; }
+.try p { grid-column: 1 / -1; color: var(--soft); font-size: 13px; }
+
+input[type=text], input[type=search] {
+  height: 38px;
+  width: 100%;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--back);
+}
+input::placeholder { color: var(--soft); opacity: .8; }
+input:focus { outline: 2px solid var(--go-fill); outline-offset: -1px; border-color: transparent; }
+input[type=search]::-webkit-search-cancel-button { display: none; }
+
+/* ── Списки ────────────────────────────────────────────────────── */
+
+.list > * { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 10px 8px 16px; }
+.list > * + *, .rows > .row + .row { border-top: 1px solid var(--line); }
+.list:empty { display: none; }
+.list > .empty { color: var(--soft); min-height: 0; padding: 14px 16px; }
+
+.fix { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; font-size: 15px; user-select: text; -webkit-user-select: text; }
+.fix svg { width: 16px; height: 16px; color: var(--soft); }
+.fix mark { background: none; color: var(--miss); }
+.fix ins { color: var(--go); text-decoration: none; }
+.fix mark, .fix ins { font-weight: 600; }
+.gone .fix { opacity: .55; }
+
+.meta { margin-left: auto; color: var(--soft); font-size: 13px; white-space: nowrap; }
+/* Кнопка появляется под рукой, на месте подписи. */
+#recent > * { position: relative; padding-right: 16px; }
+#recent .link { position: absolute; right: 16px; opacity: 0; }
+#recent > :is(:hover, :focus-within) .link { opacity: 1; }
+#recent > :is(:hover, :focus-within) .link + .meta { opacity: 0; }
+
+.app-icon { width: 28px; height: 28px; flex: none; }
+.app-cap { display: grid; place-items: center; width: 28px; height: 28px; padding-bottom: 2px; flex: none; border-radius: 7px; background: var(--key); box-shadow: inset 0 0 0 1px var(--line), inset 0 -3px 0 var(--edge); font-size: 13px; font-weight: 600; }
+.app-name { min-width: 0; margin-right: auto; }
+.app-name span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.app-name small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--soft); font-size: 12px; }
+.fresh { animation: fresh 1.6s; }
+@keyframes fresh { from, 40% { background: color-mix(in srgb, var(--go-fill) 18%, transparent); } }
+
+.legend { display: flex; flex-wrap: wrap; gap: 4px 22px; margin-top: -8px; color: var(--soft); font-size: 13px; }
+.legend div { display: flex; gap: 6px; }
+.legend dt { color: var(--ink); font-weight: 600; }
+.legend dd { margin: 0; }
+
+.search { position: relative; flex: none; width: 230px; }
+.search svg { position: absolute; left: 11px; top: 10px; width: 18px; height: 18px; color: var(--soft); pointer-events: none; }
+.search input { padding-left: 36px; background: var(--card); }
+
+/* Тень вместо рамки: у первого видимого раздела её обрежет край карточки. */
+.groups { overflow: hidden; }
+.groups details { box-shadow: 0 -1px var(--line); }
+.groups summary { display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 16px 0 12px; list-style: none; font-weight: 500; border-radius: 14px; }
+.groups summary::-webkit-details-marker { display: none; }
+.groups summary svg { width: 18px; height: 18px; color: var(--soft); transition: transform .15s; }
+.groups details[open] summary svg { transform: rotate(90deg); }
+.groups summary small { color: var(--soft); font-size: 13px; font-weight: 400; }
+.groups summary em { margin-left: auto; font-style: normal; font-weight: 400; font-size: 13px; color: var(--soft); }
+.groups .list > * { padding-left: 16px; }
+.groups .list > :first-child { border-top: 1px solid var(--line); }
+
+/* ── Настройки строками ────────────────────────────────────────── */
+
+.row { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 14px 18px; }
+.row > div:first-child { min-width: 0; }
+.row p { color: var(--soft); max-width: 62ch; }
+.row.under { padding-left: 40px; }
+.row.under[inert] { opacity: .45; }
+.row.wide { display: grid; gap: 12px; }
+.row .samples { display: flex; flex-wrap: wrap; gap: 2px 20px; }
+.row .samples .fix { font-size: 14px; color: var(--soft); }
+.path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; -webkit-user-select: text; }
+.sure { display: flex; align-items: center; gap: 8px; flex: none; }
+
+.combo { display: inline-flex; align-items: center; gap: 5px; }
+.combo kbd {
+  --k: 30px;
+  min-width: 30px;
+  height: 30px;
+  padding: 0 9px 3px;
+  background: var(--key);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line), inset 0 -3px 0 var(--edge);
+  font-size: 13px;
+  font-weight: 500;
+}
+.hotkey { display: flex; align-items: center; gap: 6px; flex: none; }
+#hotkey { padding: 4px 6px; border-radius: 10px; min-height: 38px; }
+#hotkey:hover { background: var(--sunk); }
+#hotkey.listening { padding-inline: 14px; background: var(--sunk); outline: 2px solid var(--go-fill); }
+
+/* ── Словарь ───────────────────────────────────────────────────── */
+
+.add { display: flex; gap: 10px; }
+.add .btn { height: 36px; }
+.chips { display: flex; flex-wrap: wrap; gap: 9px 8px; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 4px 2px 12px;
+  border-radius: 9px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line), 0 2px 0 var(--edge);
+  font-weight: 500;
+}
+.chip .icon { width: 24px; height: 24px; margin-left: 2px; }
+.chip .icon svg { width: 16px; height: 16px; }
+.chips > .empty { color: var(--soft); padding: 4px 2px; }
+
+/* ── Сообщения ─────────────────────────────────────────────────── */
+
+.banner { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; padding: 14px 16px; border-radius: 14px; background: color-mix(in srgb, #f2a93b 18%, var(--card)); }
+.banner svg { width: 24px; height: 24px; color: color-mix(in srgb, #e0901a 80%, var(--ink)); }
+.banner div { margin-right: auto; }
+
+.toast { position: fixed; left: calc(50% + 104px); bottom: 20px; transform: translateX(-50%); display: flex; gap: 14px; padding: 10px 16px; border-radius: 11px; background: #26302a; color: #f1f5f0; box-shadow: 0 6px 24px rgb(0 0 0 / .28); max-width: min(520px, 60vw); }
+.toast .link { color: #6fe09b; font-size: 14px; flex: none; }
+
+@media (max-width: 860px) {
+  body { grid-template-columns: 172px minmax(0, 1fr); }
+  main { padding-inline: 20px; }
+  .toast { left: calc(50% + 86px); }
+  .search { width: 180px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

@@ -137,6 +137,8 @@ struct AppState {
     pause_until_ms: u64,
     panel: Option<PanelLink>,
     panel_pid: u32,
+    /// Окно открылось и что-то сказало.
+    panel_spoke: bool,
     jobs: Vec<Job>,
 }
 
@@ -1019,19 +1021,21 @@ unsafe fn on_panel() {
         match event {
             FromPanel::Started(pid) => {
                 AllowSetForegroundWindow(pid);
-                with_state(|st| st.panel_pid = pid);
+                with_state(|st| (st.panel_pid, st.panel_spoke) = (pid, false));
             }
             FromPanel::Line(line) => {
+                with_state(|st| st.panel_spoke = true);
                 if let Ok(command) = serde_json::from_str::<Command>(&line) {
                     run_command(command);
                 }
             }
             FromPanel::Closed(why) => {
-                with_state(|st| {
+                let spoke = with_state(|st| {
                     st.panel = None;
                     st.engine.trying = false;
+                    st.panel_spoke
                 });
-                if why.is_some() {
+                if why.is_some() && spoke == Some(false) {
                     update_tray(Some("Окно настроек не открылось. Настройки можно поменять в config.json рядом с программой."));
                 }
             }
@@ -1307,6 +1311,7 @@ pub fn run(options: Options) -> Result<(), String> {
             pause_until_ms: 0,
             panel: None,
             panel_pid: 0,
+            panel_spoke: false,
             jobs: Vec::new(),
         };
         STATE.with(|c| *c.borrow_mut() = Some(state));

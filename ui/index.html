@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; img-src data:">
+<title>SmartKeys</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-logo" viewBox="0 0 100 100">
+    <linearGradient id="green" x2="0" y2="1"><stop stop-color="#29c864"/><stop offset="1" stop-color="#117a3a"/></linearGradient>
+    <rect x="4" y="4" width="92" height="92" rx="21" fill="url(#green)"/>
+    <path fill="#fff" fill-rule="evenodd" d="M23.5 36h53a7.5 7.5 0 0 1 7.5 7.5v27a7.5 7.5 0 0 1-7.5 7.5h-53a7.5 7.5 0 0 1-7.5-7.5v-27a7.5 7.5 0 0 1 7.5-7.5z
+      M23 43v8h8v-8z M34.6 43v8h8v-8z M46 43v8h8v-8z M57.6 43v8h8v-8z M69 43v8h8v-8z
+      M23 54.5v8h8v-8z M34.6 54.5v8h8v-8z M46 54.5v8h8v-8z M57.6 54.5v8h8v-8z M69 54.5v8h8v-8z M33.5 66v7h33v-7z"/>
+    <path fill="#fff" d="M70 9q0 12.5 12.5 12.5q-12.5 0-12.5 12.5q0-12.5-12.5-12.5q12.5 0 12.5-12.5z M54.5 20.3q0 6.2 6.2 6.2q-6.2 0-6.2 6.2q0-6.2-6.2-6.2q6.2 0 6.2-6.2z"/>
+  </symbol>
+  <symbol id="i-overview" viewBox="0 0 20 20"><path d="M3.5 4.5a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z M3.5 17h13 M7.2 11.5l2.8-5.5l2.8 5.5 M8.3 9.6h3.4"/></symbol>
+  <symbol id="i-apps" viewBox="0 0 20 20"><path d="M3 5a1.5 1.5 0 0 1 1.5-1.5h11a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-11a1.5 1.5 0 0 1-1.5-1.5z M3 7.5h14"/></symbol>
+  <symbol id="i-words" viewBox="0 0 20 20"><path d="M10 5.5c-1.6-1.2-4-1.8-7-1.8v11.6c3 0 5.4.6 7 1.8c1.6-1.2 4-1.8 7-1.8v-11.6c-3 0-5.4.6-7 1.8z M10 5.5v11.6"/></symbol>
+  <!-- Корректорский знак «поменять местами». -->
+  <symbol id="i-fixes" viewBox="0 0 20 20"><path d="M3 16v-8.5a3.5 3.5 0 0 1 7 0v5a3.5 3.5 0 0 0 7 0v-8.5"/></symbol>
+  <symbol id="i-general" viewBox="0 0 20 20"><path d="M3 6h8 M15 6h2 M3 14h2 M9 14h8 M13 4a2 2 0 1 1 0 4a2 2 0 0 1 0-4z M7 12a2 2 0 1 1 0 4a2 2 0 0 1 0-4z"/></symbol>
+  <symbol id="i-cross" viewBox="0 0 20 20"><path d="M6 6l8 8 M14 6l-8 8"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 20 20"><path d="M8 5.5l4.5 4.5l-4.5 4.5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 20 20"><path d="M9 3.5a5.5 5.5 0 1 1 0 11a5.5 5.5 0 0 1 0-11z M13.2 13.2l3.8 3.8"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 20 20"><path d="M3.5 10h12 M11.5 6l4 4l-4 4"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 20 20"><path d="M10 3l7.5 13.5h-15z M10 8.5v3.5 M10 14.2v.1"/></symbol>
+</svg>
+
+<nav class="side" aria-label="Разделы">
+  <div class="brand">
+    <svg aria-hidden="true"><use href="#i-logo"/></svg>
+    <span>SmartKeys</span>
+  </div>
+  <button data-go="overview"><svg><use href="#i-overview"/></svg>Обзор</button>
+  <button data-go="apps"><svg><use href="#i-apps"/></svg>Программы</button>
+  <button data-go="words"><svg><use href="#i-words"/></svg>Словарь</button>
+  <button data-go="fixes"><svg><use href="#i-fixes"/></svg>Исправления</button>
+  <button data-go="general"><svg><use href="#i-general"/></svg>Общие</button>
+  <p class="side-state" id="side-state"><i></i><span></span></p>
+</nav>
+
+<main>
+  <div class="banner" id="banner" hidden>
+    <svg><use href="#i-alert"/></svg>
+    <div><b></b><p></p></div>
+    <button class="btn" hidden></button>
+  </div>
+
+  <!-- Обзор -->
+  <section data-page="overview">
+    <div class="mat" id="mat">
+      <header>
+        <h1 id="state-title"></h1>
+        <button class="mat-btn" data-pause="15">Пауза 15 мин</button>
+        <button class="mat-btn" data-pause="60">1 час</button>
+        <button class="switch big" role="switch" id="power" aria-label="SmartKeys включён"><i></i></button>
+      </header>
+      <p id="state-text"></p>
+      <div class="demo" id="demo">
+        <div class="keys" id="keys-typed"></div>
+        <div class="keys" id="keys-fixed"></div>
+      </div>
+      <footer>
+        <p id="demo-note"></p>
+        <button class="mat-btn" id="demo-protect"></button>
+      </footer>
+    </div>
+
+    <div class="card try">
+      <label for="try">Попробуйте здесь</label>
+      <input id="try" type="text" placeholder="ghbdtn, rfr ltkf" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <p id="try-note"></p>
+    </div>
+
+    <div class="head">
+      <h2>Недавние исправления</h2>
+      <p id="stats"></p>
+      <button class="link" id="clear-recent">Очистить</button>
+    </div>
+    <div class="card list" id="recent"></div>
+    <p class="fine" id="recent-note"></p>
+  </section>
+
+  <!-- Программы -->
+  <section data-page="apps" hidden>
+    <header class="page-head">
+      <div>
+        <h1>Программы</h1>
+      </div>
+      <label class="search"><svg><use href="#i-search"/></svg><input id="apps-search" type="search" placeholder="Найти программу" aria-label="Найти программу" autocomplete="off" spellcheck="false"></label>
+    </header>
+    <dl class="legend">
+      <div><dt>Всё</dt><dd>опечатки и раскладка</dd></div>
+      <div><dt>Русский</dt><dd>код и английские слова не трогает</dd></div>
+      <div><dt>Выкл</dt><dd>ничего не исправляет</dd></div>
+    </dl>
+
+    <div class="head"><h2>Открыты сейчас</h2><button class="link" id="choose-app">Добавить другую…</button></div>
+    <div class="card list" id="apps-running"></div>
+    <p class="fine" id="apps-hint" hidden>Нужной программы нет? Откройте её, и она появится в списке.</p>
+
+    <div class="head"><h2>Ваши исключения</h2><button class="link" id="reset-apps">Вернуть как было</button></div>
+    <div class="card list" id="apps-own"></div>
+
+    <div class="head"><h2>Исключения по умолчанию</h2></div>
+    <div class="card groups" id="apps-known"></div>
+    <p class="fine" id="apps-none" hidden>Ничего не нашлось. Откройте программу — она появится в списке.</p>
+  </section>
+
+  <!-- Словарь -->
+  <section data-page="words" hidden>
+    <header class="page-head">
+      <div>
+        <h1>Словарь</h1>
+        <p>Имена, термины и сленг, которых нет в обычном словаре.</p>
+      </div>
+    </header>
+    <form class="add" id="add-words">
+      <input type="text" id="new-words" placeholder="Новое слово или сразу несколько через запятую" aria-label="Новые слова" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <button class="btn go">Добавить</button>
+    </form>
+
+    <div class="head"><h2>Мои слова</h2><p id="own-count"></p></div>
+    <p class="lead">Не исправляются и подставляются, если вы в них ошиблись.</p>
+    <div class="chips" id="own-words"></div>
+
+    <div id="kept-block">
+      <div class="head"><h2>Не трогать</h2></div>
+      <p class="lead">Эти слова вы вернули после исправления. SmartKeys их больше не меняет, но и вместо других не предлагает.</p>
+      <div class="chips" id="kept-words"></div>
+    </div>
+
+    <div id="returned-block">
+      <div class="head"><h2>Возвращали</h2></div>
+      <p class="lead" id="returned-lead"></p>
+      <div class="card list" id="returned-words"></div>
+    </div>
+  </section>
+
+  <!-- Исправления -->
+  <section data-page="fixes" hidden>
+    <header class="page-head">
+      <div>
+        <h1>Исправления</h1>
+        <p>Решение принимается, когда вы ставите пробел. Backspace сразу после исправления возвращает как было.</p>
+      </div>
+    </header>
+
+    <div class="card rows">
+      <div class="row">
+        <div><b>Опечатки</b><p data-samples="првиет→привет, сегдня→сегодня, recieve→receive"></p></div>
+        <button class="switch" role="switch" data-flag="autocorrect" aria-label="Исправлять опечатки"><i></i></button>
+      </div>
+      <div class="row">
+        <div><b>Забытая раскладка</b><p data-samples="ghbdtn→привет, руддщ→hello"></p></div>
+        <button class="switch" role="switch" data-flag="layout_switch" aria-label="Исправлять слова в чужой раскладке"><i></i></button>
+      </div>
+      <div class="row under" data-needs="layout_switch">
+        <div><b id="switch-layout-title"></b><p>После «ghbdtn» сразу включится русская, и дальше можно печатать как обычно.</p></div>
+        <button class="switch" role="switch" data-flag="switch_system_layout" aria-label="Переключать раскладку системы"><i></i></button>
+      </div>
+    </div>
+
+    <div class="head"><h2>Насколько смело</h2></div>
+    <div class="card rows">
+      <div class="row wide">
+        <div id="boldness"></div>
+        <p id="boldness-text"></p>
+      </div>
+      <div class="row">
+        <div><b>Самое короткое слово</b><p>Опечатки в словах короче не исправляются.</p></div>
+        <div class="stepper" id="min-len"></div>
+      </div>
+      <div class="row">
+        <div><b>Возвратов до запоминания</b><p>Вернули слово столько раз — больше оно не исправляется.</p></div>
+        <div class="stepper" id="whitelist-after"></div>
+      </div>
+    </div>
+
+    <div class="head"><h2>Когда молчать и предупреждать</h2></div>
+    <div class="card rows">
+      <div class="row">
+        <div><b>Молчать в играх</b><p>Когда программа занимает весь экран. Браузеров и редакторов это не касается.</p></div>
+        <button class="switch" role="switch" data-flag="auto_pause_fullscreen" aria-label="Молчать в играх"><i></i></button>
+      </div>
+      <div class="row">
+        <div><b>Предупреждать о секретах</b><p>Уведомление, если набранное похоже на номер карты или ключ доступа.</p></div>
+        <button class="switch" role="switch" data-flag="secret_guard" aria-label="Предупреждать о секретах"><i></i></button>
+      </div>
+      <div class="row under" data-needs="secret_guard">
+        <div><b>Со звуком</b></div>
+        <button class="switch" role="switch" data-flag="sound_on_secret" aria-label="Звук вместе с предупреждением"><i></i></button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Общие -->
+  <section data-page="general" hidden>
+    <header class="page-head"><div><h1>Общие</h1></div></header>
+
+    <div class="card rows">
+      <div class="row" id="autostart-row">
+        <div><b id="autostart-title"></b><p>Без окна, только значок рядом с часами.</p></div>
+        <button class="switch" role="switch" id="autostart" aria-labelledby="autostart-title"><i></i></button>
+      </div>
+      <div class="row">
+        <div><b>Пауза с клавиатуры</b><p id="hotkey-text"></p></div>
+        <div class="hotkey">
+          <button id="hotkey" aria-label="Сменить сочетание"></button>
+          <button class="icon" id="hotkey-clear" aria-label="Убрать сочетание" title="Убрать сочетание"><svg><use href="#i-cross"/></svg></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card rows">
+      <div class="row">
+        <div><b>Файл настроек</b><p class="path" id="config-path"></p></div>
+        <button class="btn" id="show-config">Показать в папке</button>
+      </div>
+      <div class="row" id="reset-row">
+        <div><b>Настройки по умолчанию</b><p>Слова в словаре останутся.</p></div>
+        <span class="sure"><button class="btn" id="reset">Сбросить</button></span>
+      </div>
+    </div>
+
+    <div class="card rows">
+      <div class="row">
+        <div><b id="about-title"></b><p>Всё считается на этом компьютере. Набранный текст никуда не отправляется и не записывается.</p></div>
+        <button class="btn" id="open-site">Страница на GitHub</button>
+      </div>
+      <div class="row">
+        <div><b>Закрыть программу</b><p>Исправлений не будет, пока вы не запустите SmartKeys снова.</p></div>
+        <span class="sure"><button class="btn" id="quit">Выйти</button></span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" hidden><span></span><button class="link"></button></div>
+
+<script>/*SCRIPT*/</script>
+</body>
+</html>

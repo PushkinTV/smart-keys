@@ -8,5 +8,6 @@ pub mod lexicon;
 pub mod model;
 pub mod panel;
 pub mod panel_link;
+pub mod panel_page;
 pub mod secrets_guard;
 pub mod system;

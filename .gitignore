@@ -24,3 +24,5 @@ dictionaries/raw/
 # Сборка
 target/
 smart_keys.exe
+smart_keys_settings.exe
+WebView2Loader.dll
