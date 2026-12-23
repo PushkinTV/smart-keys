@@ -1,0 +1,7 @@
+{
+  "uuid": "smart-keys@pushkintv.github.io",
+  "name": "SmartKeys",
+  "description": "Tells SmartKeys which window and keyboard layout are current, and switches the layout when it asks. Does not see what you type.\n\nСообщает SmartKeys, какое окно и какая раскладка сейчас выбраны, и переключает раскладку по его просьбе. Нажатий не видит.",
+  "url": "https://github.com/PushkinTV/smart-keys",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"]
+}

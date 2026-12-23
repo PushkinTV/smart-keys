@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=SmartKeys
+GenericName=Автокоррекция
+Comment=Исправляет опечатки и забытую раскладку прямо во время набора
+Keywords=опечатки;раскладка;клавиатура;автозамена;autocorrect;layout;typo;keyboard;
+Icon=smart-keys
+TryExec=smart-keys
+Exec=smart-keys
+Categories=Utility;
+SingleMainWindow=true
+StartupWMClass=smart-keys

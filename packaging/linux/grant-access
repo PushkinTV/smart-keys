@@ -1,0 +1,32 @@
+#!/bin/sh
+# Даёт SmartKeys доступ к клавиатуре. Запускается от администратора: при установке, а если
+# доступ пропал — кнопкой из окна настроек.
+#
+# Доступ получает только сама программа, а не человек и не остальные его программы: группу
+# «input» ей даёт её файл.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+folder=$(dirname "$(readlink -f "$0")")
+program=$folder/smart_keys
+
+# Файл, который может подменить кто угодно, доступ получить не должен.
+for place in "$folder" "$program"; do
+  if [ "$(stat -c %u "$place")" != 0 ] || [ $((0$(stat -c %a "$place") & 022)) != 0 ]; then
+    echo "$place может менять не только администратор. Установите SmartKeys через install.sh." >&2
+    exit 1
+  fi
+done
+
+getent group input >/dev/null || groupadd --system input
+chown root:input "$program"
+chmod 2755 "$program"
+
+# Виртуальная клавиатура, через которую программа печатает. Правило udev даст к ней доступ
+# после перезагрузки, а сейчас даём его сами.
+modprobe uinput 2>/dev/null || true
+udevadm control --reload 2>/dev/null || true
+if [ -e /dev/uinput ]; then
+  chown root:input /dev/uinput
+  chmod 660 /dev/uinput
+fi

@@ -1,0 +1,3 @@
+# SmartKeys prints corrections through a virtual keyboard. Only the group "input" may
+# create one, and only the program itself runs with that group.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"
