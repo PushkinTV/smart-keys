@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     Ru,
@@ -64,6 +66,16 @@ const EN_TO_RU_PAIRS: &[(char, char)] = &[
     ('Z', 'Я'), ('X', 'Ч'), ('C', 'С'), ('V', 'М'), ('B', 'И'), ('N', 'Т'), ('M', 'Ь'), ('<', 'Б'), ('>', 'Ю'),
 ];
 
+/// «Русская» от Apple, которую macOS включает сама: «ё» и знаки у неё на других клавишах.
+/// А «Русская – ПК» — такая же, как в Windows.
+static APPLE_RUSSIAN: AtomicBool = AtomicBool::new(false);
+
+const APPLE_PAIRS: &[(char, char)] = &[('\\', 'ё'), ('|', 'Ё'), ('`', ']'), ('~', '[')];
+
+pub fn set_apple_russian(on: bool) {
+    APPLE_RUSSIAN.store(on, Ordering::Relaxed);
+}
+
 pub fn key_coords(ch: char, lang: Lang) -> Option<(f32, f32)> {
     let low = ch.to_lowercase().next()?;
     let rows = match lang {
@@ -98,11 +110,17 @@ pub fn is_adjacent(a: char, b: char, lang: Lang) -> bool {
 }
 
 pub fn switch_layout(text: &str, to_lang: Lang) -> String {
+    switch_between(text, to_lang, APPLE_RUSSIAN.load(Ordering::Relaxed))
+}
+
+fn switch_between(text: &str, to_lang: Lang, apple: bool) -> String {
+    let own: &[(char, char)] = if apple { APPLE_PAIRS } else { &[] };
     let mut out = String::with_capacity(text.len() * 2);
     for ch in text.chars() {
+        let mut pairs = own.iter().chain(EN_TO_RU_PAIRS);
         let mapped = match to_lang {
-            Lang::Ru => EN_TO_RU_PAIRS.iter().find(|(e, _)| *e == ch).map(|(_, r)| *r),
-            Lang::En => EN_TO_RU_PAIRS.iter().find(|(_, r)| *r == ch).map(|(e, _)| *e),
+            Lang::Ru => pairs.find(|(e, _)| *e == ch).map(|(_, r)| *r),
+            Lang::En => pairs.find(|(_, r)| *r == ch).map(|(e, _)| *e),
         };
         out.push(mapped.unwrap_or(ch));
     }
@@ -112,7 +130,17 @@ pub fn switch_layout(text: &str, to_lang: Lang) -> String {
 /// Знак препинания, набранный в чужой раскладке, → знак, который хотели:
 /// запятая в русской раскладке — это «?» в английской, точка — «/».
 pub fn switch_punct(ch: char, to_lang: Lang) -> char {
+    switch_sign(ch, to_lang, APPLE_RUSSIAN.load(Ordering::Relaxed))
+}
+
+fn switch_sign(ch: char, to_lang: Lang, apple: bool) -> char {
     match (to_lang, ch) {
+        (Lang::Ru, '^') if apple => ',',
+        (Lang::Ru, '&') if apple => '.',
+        (Lang::Ru, '$') if apple => '%',
+        (Lang::Ru, '@') if apple => '"',
+        // «/» и «?» у неё там же, где в английской раскладке.
+        _ if apple => ch,
         (Lang::Ru, '?') => ',',
         (Lang::Ru, '/') => '.',
         (Lang::Ru, '&') => '?',

@@ -13,9 +13,12 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
-use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use tao::dpi::LogicalSize;
+#[cfg(not(target_os = "macos"))]
+use tao::dpi::{PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+#[cfg(not(target_os = "macos"))]
 use tao::monitor::MonitorHandle;
 use tao::window::{Icon, Theme, Window, WindowBuilder};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
@@ -170,6 +173,7 @@ fn background(theme: Theme) -> (u8, u8, u8, u8) {
 }
 
 /// Ставит окно посередине того экрана, где сейчас мышь, целиком над панелью задач.
+#[cfg(not(target_os = "macos"))]
 fn centre(window: &Window) {
     let monitor = window
         .cursor_position()
@@ -208,9 +212,33 @@ fn free_area(monitor: &MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u3
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn free_area(monitor: &MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
     (monitor.position(), monitor.size())
+}
+
+/// То же для macOS, без Dock и строки меню. Здесь всё в точках: библиотека переводит их в
+/// пиксели по тому экрану, где окно создано, а мышь может быть на экране с другим масштабом.
+#[cfg(target_os = "macos")]
+fn centre(window: &Window) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSScreen, NSWindow};
+    use objc2_foundation::{NSMouseInRect, NSPoint, NSRect, NSSize};
+    use tao::platform::macos::WindowExtMacOS;
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(window) = (unsafe { window.ns_window().cast::<NSWindow>().as_ref() }) else { return };
+    let (screens, mouse) = (NSScreen::screens(mtm), NSEvent::mouseLocation());
+    let here = screens.iter().find(|s| NSMouseInRect(mouse, s.frame(), false));
+    let Some(screen) = here.or_else(|| screens.firstObject()) else { return };
+    let free = screen.visibleFrame();
+    let inside = NSRect::new(NSPoint::ZERO, NSSize::new(SIZE.width, SIZE.height));
+    let wanted = window.frameRectForContentRect(inside).size;
+    let size = NSSize::new(wanted.width.min(free.size.width), wanted.height.min(free.size.height));
+    let at = NSPoint::new(
+        free.origin.x + (free.size.width - size.width) / 2.0,
+        free.origin.y + (free.size.height - size.height) / 2.0,
+    );
+    window.setFrame_display(NSRect::new(at, size), false);
 }
 
 fn open_page(
@@ -253,7 +281,45 @@ fn attach(builder: WebViewBuilder, window: &Window) -> wry::Result<WebView> {
 
 #[cfg(target_os = "macos")]
 fn attach(builder: WebViewBuilder, window: &Window) -> wry::Result<WebView> {
+    add_menu();
     builder.build(window)
+}
+
+/// В macOS сочетания клавиш берутся из меню: без него не работали бы ни ⌘C с ⌘V, ни ⌘W.
+/// ⌘Q закрывает только окно, сама программа работает дальше.
+#[cfg(target_os = "macos")]
+fn add_menu() {
+    use objc2::runtime::Sel;
+    use objc2::{sel, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
+
+    type Items<'a> = &'a [(&'a str, Sel, &'a str)];
+    let menus: [(&str, Items); 3] = [
+        ("SmartKeys", &[("Закрыть настройки", sel!(terminate:), "q")]),
+        ("Правка", &[
+            ("Отменить", sel!(undo:), "z"),
+            ("Повторить", sel!(redo:), "Z"),
+            ("Вырезать", sel!(cut:), "x"),
+            ("Скопировать", sel!(copy:), "c"),
+            ("Вставить", sel!(paste:), "v"),
+            ("Выбрать все", sel!(selectAll:), "a"),
+        ]),
+        ("Окно", &[("Свернуть", sel!(performMiniaturize:), "m"), ("Закрыть", sel!(performClose:), "w")]),
+    ];
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let text = NSString::from_str;
+    let bar = NSMenu::new(mtm);
+    for (title, items) in menus {
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &text(title));
+        for (title, action, key) in items {
+            unsafe { menu.addItemWithTitle_action_keyEquivalent(&text(title), Some(*action), &text(key)) };
+        }
+        let item = NSMenuItem::new(mtm);
+        item.setSubmenu(Some(&menu));
+        bar.addItem(&item);
+    }
+    NSApplication::sharedApplication(mtm).setMainMenu(Some(&bar));
 }
 
 #[cfg(target_os = "linux")]

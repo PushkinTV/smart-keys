@@ -44,7 +44,7 @@ impl std::fmt::Debug for Icon {
 }
 
 /// Как назвать программу: известное имя, иначе то, что она сказала о себе.
-fn pretty_name(id: &str, own: Option<String>) -> String {
+pub fn pretty_name(id: &str, own: Option<String>) -> String {
     if let Some(known) = crate::known_apps::find(id) {
         return known.name.to_string();
     }
